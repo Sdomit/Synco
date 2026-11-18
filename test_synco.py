@@ -1,18 +1,29 @@
 import os
+import json
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
 import wave
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from synco_app import SyncoApp, make_logo
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMessageBox, QPushButton
+
+import synco_core
+import synco_cache
+from synco_app import (AMBER, BLUE, GRAY, NAVY, NO_POSITION, RED, TEXT, Cancelled, ExportDialog, SyncoApp,
+                       configure, key_for, wedding_demo)
+from synco_playback import Mixer, active_tracks, clip_at, frame_timecode, grid_size
 from synco_core import (FFMPEG, _pathurl, _place_components, _snap_rate, export_xmeml, find_offset,
                         load_audio, probe, require_ffmpeg, sync)
 
@@ -108,6 +119,12 @@ def test_media():
         paths = [cams[0], zoom, noise, cams[1], bad]
         updates = []
         results = sync(paths, progress=lambda *args: updates.append(args))
+        for r in results[:4]:
+            assert r["envelope"].dtype == np.float16
+            assert r["envelope"].min() >= 0 and r["envelope"].max() == 1
+        peaks = np.abs(load_audio(zoom)).reshape(-1, 400).max(axis=1)
+        assert len(peaks) == 90 * 20
+        np.testing.assert_array_equal(results[1]["envelope"], (peaks / peaks.max()).astype(np.float16))
         assert updates and updates[-1][0] == updates[-1][1]
         assert [r["path"] for r in results] == list(map(str, paths))
         assert [r["reference"] for r in results] == [False, True, False, False, False]
@@ -117,6 +134,17 @@ def test_media():
             assert abs(r["start"] - results[1]["start"] - expected) < 1 / 25, r
             assert r["info"]["fps"] == 25 and r["confidence"] >= 8
         assert results[2]["start"] is None, results[2]
+        check_mixer(results)
+        with gui() as window:
+            window.sync_finished(results)
+            tile = next(iter(window.viewer.tiles.values()))
+            for frame in (17, 10):
+                window.seek(tile.track["clips"][0]["start"] / 25 + frame / 25)
+                deadline = time.monotonic() + 3
+                while tile.video.videoSink().videoFrame().startTime() != frame * 40000 and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(.005)
+                assert tile.video.videoSink().videoFrame().startTime() == frame * 40000
 
         out = root / "timeline.xml"
         export_xmeml(results, out, 25)
@@ -203,6 +231,42 @@ def test_drift():
         ref, cam = sync([zoom, camera])
         assert ref["component"] == cam["component"]
         assert abs(cam["start"] - ref["start"] - start) < 0.020, cam
+        assert abs(cam["drift_ppm"] - 30) < 10 and ref["drift_ppm"] is None
+
+
+def check_mixer(results):
+    tracks = synco_core.build_tracks(results, 25)
+    a, b, cam, _ = [t for t in tracks if t["kind"] == "audio"]
+    mixer = Mixer(tracks, 25, solo=[a["id"]])
+    try:
+        assert mixer.gain_mask() == {a["id"]}
+        pcm = mixer.render(1, 48000)
+        assert pcm.shape == (48000, 2) and pcm.dtype == np.int16
+        assert pcm[:, 0].any() and not pcm[:, 1].any()
+        proc = mixer.streams[a["id"]][1]
+        mixer.render(2, 960)
+        assert mixer.streams[a["id"]][1] is proc
+        repeated = mixer.render(1, 48000)
+        assert mixer.streams[a["id"]][1] is not proc and np.array_equal(repeated, pcm)
+        mixer.muted.add(a["id"])
+        assert not mixer.gain_mask() and not mixer.render(1, 960).any() and not mixer.streams
+        mixer.solo = {b["id"]}
+        right = mixer.render(1, 48000)
+        assert np.array_equal(right[:, 1], pcm[:, 0]) and not right[:, 0].any()
+        mixer.solo = {cam["id"]}
+        mono = mixer.render(11, 48000)
+        assert mono.any() and np.array_equal(mono[:, 0], mono[:, 1])
+        first = dict(a["clips"][0], start=0, end=25, **{"in": 25})
+        second = dict(first, start=25, end=50, **{"in": 75})
+        mixer.tracks = [dict(a, clips=[first, second])]
+        mixer.solo.clear()
+        mixer.muted.clear()
+        parts = mixer.render(.98, 1920)
+        assert mixer.streams[a["id"]][0] is second
+        assert np.array_equal(parts[:960], pcm[-960:])
+        assert np.array_equal(parts[960:], mixer.render(1, 960))
+    finally:
+        mixer.close()
 
 
 def test_components():
@@ -303,11 +367,18 @@ def test_batch():
         return dict(has_audio=True, has_video=path.endswith(".mp4"),
                     duration=24 if path == paths[0] else 6)
 
+    def decode(path, sr, info):
+        if path == paths[-1]:
+            raise RuntimeError("decode failed")
+        return audio[paths.index(path)]
+
     with (patch("synco_core.probe", side_effect=info),
-          patch("synco_core.load_audio", side_effect=[*audio, RuntimeError("decode failed")])):
+          patch("synco_core.load_audio", side_effect=decode)):
         updates = []
         results = sync(paths, progress=lambda *args: updates.append(args))
     matches = [message for _, _, message in updates if message.startswith("Matching ")]
+    fractions = [done / total for done, total, _ in updates]
+    assert fractions == sorted(fractions)
     assert matches == [f"Matching {Path(path).name} ({i} of 3)" for i, path in enumerate(paths[1:4], 1)]
     assert [done for done, _, message in updates if message.startswith("Matching ")] == [5, 6, 7]
     assert updates[-1] == (8, 8, "Finished")
@@ -320,7 +391,7 @@ def test_batch():
             raise StopMatching(message)
 
     with (patch("synco_core.probe", side_effect=info),
-          patch("synco_core.load_audio", side_effect=audio)):
+          patch("synco_core.load_audio", side_effect=decode)):
         try:
             sync(paths[:4], progress=stop)
         except StopMatching as exc:
@@ -332,7 +403,8 @@ def test_batch():
     assert results[-1]["start"] is None and results[-1]["error"] == "decode failed"
 
     with (patch("synco_core.probe", side_effect=info),
-          patch("synco_core.load_audio", side_effect=audio[1:])):
+          patch("synco_core.load_audio", side_effect=lambda path, sr, info:
+                audio[next(i for i, p in enumerate(paths) if Path(p).name == path)])):
         separate = sync([Path(path).name for path in paths[1:4]])
     assert all(r["start"] is None and "component" not in r for r in separate)
 
@@ -387,449 +459,474 @@ def test_track_layout():
         assert (size.findtext("width"), size.findtext("height")) == ("1920", "1080")
 
 
+@contextmanager
+def gui():
+    app = QApplication.instance() or QApplication([])
+    configure(app)
+    with tempfile.TemporaryDirectory() as temp:
+        QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, temp)
+        settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "SyncoQtTests", "Synco")
+        window = SyncoApp(settings, restore=False)
+        window.show()
+        app.processEvents()
+        try:
+            with patch.dict(os.environ, LOCALAPPDATA=temp):
+                yield window
+        finally:
+            window.exported = True
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                window.close()
+            window.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def wait_worker(window):
+    deadline = time.monotonic() + 5
+    while window.busy and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(.005)
+    assert not window.busy
+
+
 def test_gui_groups():
-    hint = ("Add one folder per camera plus the recorder audio. "
-            "Clips in the same folder are treated as one camera.")
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        app = SyncoApp(root)
-        assert app.status.get() == app.placeholder.cget("text") == hint
-        assert app.placeholder.winfo_manager() == "place"
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp) / "A" / "CLIP"
-            nested = folder / "card1"
-            nested.mkdir(parents=True)
-            (nested / "a.mp4").touch()
-            loose = Path(temp) / "B" / "CLIP" / "b.mp4"
-
-            def read(path):
-                return dict(path=path, has_video=True, has_audio=False, duration=6)
-
-            with (patch.object(app, "start_worker", lambda label, work, done, **kw: done(work())),
-                  patch("synco_core.probe", side_effect=read)):
-                app.add_media((), folder)
-                app.add_media([loose])
-                app.sync()
-            assert [r["group"] for r in app.results] == [str(folder), str(loose.parent)]
-            assert [app.tree.set(key, "Folder") for key in app.clips] == [
-                os.path.join(camera, "CLIP") for camera in ("A", "B")]
-            assert app.status.get() == "Nothing to export - no clip has a sync position"
-            assert app.export_button.instate(["disabled"]) and app.fps.get() == "Auto (25)"
-            assert not app.placeholder.winfo_manager()
-            with patch("synco_app.messagebox.askokcancel", return_value=True) as confirm:
-                app.clear()
-                confirm.assert_called_once()
-            assert app.status.get() == hint and app.placeholder.winfo_manager() == "place"
-            broken = folder / "broken.mp4"
-            with (patch.object(app, "start_worker", lambda label, work, done: done(work())),
-                  patch("synco_core.probe", side_effect=RuntimeError(f"ffprobe failed\n{broken}: invalid media"))):
-                app.add_media([broken])
-            assert app.status.get().endswith("broken.mp4: invalid media")
-            assert "\n" not in app.status.get() and str(folder) not in app.status.get()
-    finally:
-        root.update_idletasks()
-        root.destroy()
+    with gui() as window, tempfile.TemporaryDirectory() as temp:
+        assert window.placeholder.isVisible() and not window.export_button.isEnabled()
+        folder = Path(temp) / "A" / "CLIP"
+        card = folder / "card"
+        card.mkdir(parents=True)
+        clip = card / "clip.mp4"
+        clip.touch()
+        loose = Path(temp) / "B" / "CLIP" / "loose.mp4"
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in (folder, loose)])
+        pos = QPoint(100, 100)
+        enter = QDragEnterEvent(pos, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(window, enter)
+        assert enter.isAccepted() and window.drop_border.isVisible()
+        drop = QDropEvent(QPointF(pos), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        with patch("synco_core.probe", side_effect=lambda p: dict(path=p, has_video=True, has_audio=False, duration=6)):
+            QApplication.sendEvent(window, drop)
+            wait_worker(window)
+            assert not window.drop_border.isVisible() and not window.placeholder.isVisible()
+            window.add_media([folder, loose])
+            wait_worker(window)
+            window.sync_button.click()
+            wait_worker(window)
+        assert [r["group"] for r in window.results] == [str(folder), str(loose.parent)]
+        assert [r.values[1] for r in window.model.rows] == [os.path.join(c, "CLIP") for c in ("A", "B")]
+        assert window.status.text() == NO_POSITION and not window.export_button.isEnabled()
+        assert window.fps.currentText() == "Auto (25)"
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok) as ask:
+            window.clear()
+            ask.assert_called_once()
+        assert window.placeholder.isVisible()
+        broken = folder / "broken.mp4"
+        with patch("synco_core.probe", side_effect=RuntimeError(f"ffprobe failed\n{broken}: invalid media")):
+            window.add_media([broken])
+            wait_worker(window)
+        assert window.status.text() == "broken.mp4: invalid media"
+        assert window.model.rows[0].values[7] == "unreadable: invalid media"
 
 
 def test_gui_feedback():
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        app = SyncoApp(root)
-        results, keys = [], []
-        with tempfile.TemporaryDirectory() as temp:
-            for i in range(17):
-                group = str(Path(temp) / "camera")
-                path = str(Path(group) / f"clip{i:02}.mov")
-                info = dict(path=path, group=group, has_video=i != 0, has_audio=i != 5,
-                            duration=12.5, fps=(None, 29.97, 25, 25, 50)[i] if i < 5 else 60,
-                            channels=1, width=640, height=480, sample_rate=48000)
-                key = os.path.normcase(path)
-                keys.append(key)
-                app.clips[key] = info
-                app.tree.insert("", "end", iid=key)
-                result = dict(info=info, path=path, group=group, start=None)
-                if i < 5:
-                    result.update(start=i, component=int(i > 2), reference=i == 0,
-                                  confidence=(None, 57, 9.2, 100, 21)[i])
-                elif i == 6:
-                    result.update(info={}, error="ffprobe failed\ninvalid data")
-                elif i == 7:
-                    result["ambiguous"] = True
-                results.append(result)
-            mixed = [dict(r, clock=r["component"] == 1) if i < 4 else r for i, r in enumerate(results)]
-            mixed[4] = dict(mixed[4], component=2)
-            app.sync_finished(mixed)
-            assert "2 placed by the recorder clock (real time gaps), 1 laid end to end" in app.status.get()
-            app.sync_finished(results)
-            assert app.status.get() == ("Synced 5 of 17 clips in 2 separate groups "
+    with gui() as window, tempfile.TemporaryDirectory() as temp:
+        results = []
+        for i in range(17):
+            group = str(Path(temp) / "camera")
+            path = str(Path(group) / f"clip{i:02}.mov")
+            info = dict(path=path, group=group, has_video=i != 0, has_audio=i != 5, duration=12.5,
+                        fps=(None, 29.97, 25, 25, 50)[i] if i < 5 else 60, channels=1, sample_rate=48000)
+            r = dict(info=info, path=path, group=group, start=None)
+            if i < 5:
+                r.update(start=(0, 12, 2, 100, 20)[i], component=int(i > 2), reference=i == 0,
+                         confidence=(None, 57, 9.2, 100, 21)[i])
+            elif i == 6:
+                r.update(info={}, error="ffprobe failed\ninvalid data")
+            elif i == 7:
+                r["ambiguous"] = True
+            results.append(r)
+        mixed = [dict(r, clock=r["component"] == 1) if i < 4 else r for i, r in enumerate(results)]
+        mixed[4] = dict(mixed[4], component=2)
+        window.sync_finished(mixed)
+        assert "2 placed by the recorder clock (real time gaps), 1 laid end to end" in window.status.text()
+        window.sync_finished(results)
+        assert window.status.text() == ("Synced 5 of 17 clips in 2 separate groups "
                                         "(groups are laid end to end, not in sync with each other)")
-            assert app.fps.get() == "Auto (25)"
-            assert [app.tree.set(k, "Group") for k in keys[:6]] == ["1", "1", "1", "2", "2", ""]
-            assert [app.tree.set(k, "Confidence") for k in keys[:3]] == ["reference", "good 57", "weak 9.2"]
-            assert [app.tree.set(k, "Status") for k in keys[4:9]] == [
-                "synced", "no audio track", "unreadable: invalid data", "matches more than one place", "no match found"]
-            assert [app.tree.item(k, "tags")[0] for k in keys[:9]] == [
-                "ok", "ok", "weak", "ok", "weak", "bad", "bad", "bad", "bad"]
-            assert all(app.tree.set(k, "Start") == "" for k in keys[5:])
-            for order in ((2, 4, 1, 3), (3, 1, 4, 2)):
-                root.tk.call(app.tree.heading("Confidence", "command"))
-                assert [k for k in app.tree.get_children() if k in keys[1:5]] == [keys[i] for i in order]
+        assert window.fps.currentText() == "Auto (25)" and window.export_button.isEnabled()
+        model = window.model
+        assert model.rowCount() == 17 and model.columnCount() == 9
 
-            scale = root.winfo_fpixels("1i") / 96
-            w, h = round(720 * scale), round(380 * scale)
-            root.geometry(f"{w}x{h}")
-            root.deiconify()
-            root.update()
-            assert root.minsize()[0] == w and root.minsize()[1] >= h
-            h = root.minsize()[1]
-            assert (root.winfo_width(), root.winfo_height()) == (w, h)
-            for widget in (app.tree, app.sync_button, app.export_button, app.progress, app.status_label):
-                x = widget.winfo_rootx() - root.winfo_rootx()
-                y = widget.winfo_rooty() - root.winfo_rooty()
-                assert widget.winfo_ismapped() and widget.winfo_y() >= 0
-                assert 0 <= x < x + widget.winfo_width() <= w
-                assert 0 <= y < y + widget.winfo_height() <= h
-            assert app.export_button.winfo_width() >= app.export_button.winfo_reqwidth()
-            root.withdraw()
+        def column(col, count):
+            return [model.index(i, col).data() for i in range(count)]
 
-            ready = threading.Event()
+        assert column(6, 6) == ["1", "1", "1", "2", "2", ""]
+        assert column(5, 3) == ["reference", "good 57", "weak 9.2"]
+        assert column(7, 9)[4:] == ["synced", "no audio track", "unreadable: invalid data",
+                                     "matches more than one place", "no match found"]
+        assert [model.index(i, 0).data(Qt.ForegroundRole).name() for i in (1, 2, 5, 6)] == [TEXT, AMBER, RED, RED]
+        assert all(model.index(i, 7).data(Qt.DecorationRole) for i in range(17))
+        for col, order in ((4, [0, 2, 1, 4, 3]), (5, [2, 4, 1, 3])):
+            for direction in (Qt.AscendingOrder, Qt.DescendingOrder):
+                window.table.sortByColumn(col, direction)
+                ids = [window.proxy.mapToSource(window.proxy.index(i, 0)).row() for i in range(17)]
+                assert [i for i in ids if i in order] == (order if direction == Qt.AscendingOrder else order[::-1])
+        ready, raised = threading.Event(), threading.Event()
 
-            def interrupted(paths, progress, groups):
-                assert ready.wait(4)
+        def interrupted(paths, progress, groups, **options):
+            assert ready.wait(5)
+            try:
                 progress(1, 2, "Matching")
-                assert False, "cancelled progress returned"
+            except Cancelled:
+                raised.set()
+                raise
 
-            with (patch("synco_core.sync", side_effect=interrupted),
-                  patch("synco_app.messagebox.showerror") as error,
-                  patch("synco_app.messagebox.askokcancel", return_value=False) as confirm):
-                app.sync_button.invoke()
-                assert app.cancel_button.instate(["!disabled"]) and app.export_button.instate(["disabled"])
-                app.close()
-                assert "in progress" in confirm.call_args.args[1] and confirm.call_count == 1
-                app.cancel_button.invoke()
-                ready.set()
-                deadline = time.monotonic() + 4
-                while app.busy and time.monotonic() < deadline:
-                    root.update()
-                    time.sleep(0.01)
-                assert app.status.get() == "Sync cancelled" and not error.called
-                assert app.results is results and app.export_button.instate(["!disabled"])
-                assert len(app.timeline.bars) == 17
-                assert app.cancel_button.instate(["disabled"])
-                app.clear()
-                app.media_added(([(keys[0], {})], []))
-                app.close()
-                assert confirm.call_count == 4 and app.results is results and len(app.clips) == 17
-                assert confirm.call_args.args[1] == "This discards the current sync of 17 clips."
+        with (patch("synco_core.sync", side_effect=interrupted),
+              patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel) as ask):
+            window.sync_button.click()
+            assert window.cancel_button.isVisible() and not window.export_button.isEnabled()
+            assert not window.close() and "in progress" in ask.call_args.args[2]
+            window.cancel_button.click()
+            ready.set()
+            wait_worker(window)
+            assert raised.is_set() and window.status.text() == "Sync cancelled"
+            assert window.results is results and window.export_button.isEnabled()
+            window.clear()
+            window.media_added(([(key_for("extra.mov"), {})], []))
+            assert not window.close() and ask.call_count == 4 and window.results is results
 
-            path = str(Path(temp) / "cut.xml")
-            app.sequence.set("Cut:1?")
-            with (patch("synco_app.messagebox.askokcancel", return_value=True) as confirm,
-                  patch("synco_app.filedialog.asksaveasfilename", return_value=path) as save,
-                  patch("synco_app.messagebox.askyesno", return_value=True) as success,
-                  patch.object(app, "start_worker", lambda label, work, done: done(work())),
-                  patch("synco_app.subprocess.Popen") as explorer):
-                app.export()
-                lines = confirm.call_args.args[1].splitlines()
-                assert lines[0].startswith("12 of 17 clips")
-                assert lines[1:11] == [Path(k).name for k in keys[5:15]]
-                assert lines[11:] == ["... and 2 more", "Clips are 25, 29.97 and 50 fps; the sequence will be 25 fps"]
-                assert save.call_args.kwargs["initialfile"] == "Cut_1_.xml"
-                assert ET.parse(path).findtext("sequence/rate/timebase") == "25"
-                summary = success.call_args.args[1]
-                assert "Exported 5 clips on 4 video tracks at 25 fps, 12 skipped" in summary
-                assert all(hint in summary for hint in ("Premiere: File > Import", "Resolve: File > Import > Timeline"))
-                explorer.assert_called_once_with(["explorer", "/select,", os.path.normpath(path)])
-                confirm.reset_mock()
-                assert app.confirm_discard(closing=True) and not confirm.called
+        path = str(Path(temp) / "cut.xml")
+        window.sequence.setText("Cut:1?")
 
-            app.tree.selection_set(keys[1], *keys[3:5])
-            app.remove_selected()
-            assert app.results == [results[0], results[2], *results[5:]]
-            assert app.tree.set(keys[2], "Start") == "0:00:02.000" and app.export_button.instate(["!disabled"])
-            app.fps.set("30")
-            with (patch("synco_app.messagebox.askokcancel", return_value=False) as confirm,
-                  patch("synco_app.filedialog.asksaveasfilename") as save):
-                app.export()
-                assert "Clips are 25 fps; the sequence will be 30 fps" in confirm.call_args.args[1]
-                assert not save.called
-            app.tree.selection_set(keys[0], keys[2])
-            app.remove_selected()
-            assert app.export_button.instate(["disabled"])
-            assert not app.timeline.winfo_manager()
-            with patch("synco_app.filedialog.asksaveasfilename") as save:
-                app.export()
-                assert not save.called and app.status.get() == "Nothing to export - no clip has a sync position"
-    finally:
-        root.destroy()
+        def show_export(box):
+            assert "Exported 5 clips on" in box.text() and "12 skipped" in box.text()
+            assert "Premiere: File > Import" in box.text() and "Resolve: File > Import > Timeline" in box.text()
+            next(b for b in box.buttons() if b.text() == "Show in Explorer").click()
+
+        def choose(dialog):
+            dialog.browse()
+            return QDialog.Accepted
+
+        with (patch.object(QMessageBox, "warning", return_value=QMessageBox.Ok) as warn,
+              patch.object(ExportDialog, "exec", choose),
+              patch.object(QFileDialog, "getSaveFileName", return_value=(path, "")) as save,
+              patch.object(QMessageBox, "exec", show_export),
+              patch.object(window, "reveal") as reveal):
+            window.export()
+            wait_worker(window)
+            lines = warn.call_args.args[2].splitlines()
+            assert lines[0].startswith("12 of 17 clips")
+            assert lines[1:11] == [Path(r["path"]).name for r in results[5:15]]
+            assert lines[11:] == ["... and 2 more", "Clips are 25, 29.97 and 50 fps; the sequence will be 25 fps"]
+            assert Path(save.call_args.args[2]).name == "Cut_1_.xml"
+            assert ET.parse(path).findtext("sequence/rate/timebase") == "25"
+            reveal.assert_called_once_with(path)
+            assert window.exported and window.confirm_discard(closing=True)
+        window.select_key(key_for(results[1]["path"]))
+        window.remove_selected()
+        assert window.results == results[:1] + results[2:] and window.export_button.isEnabled()
+        window.fps.setCurrentText("30")
+        with (patch.object(ExportDialog, "exec", return_value=QDialog.Accepted),
+              patch.object(QMessageBox, "warning", return_value=QMessageBox.Cancel) as warn):
+            window.export()
+            assert "the sequence will be 30 fps" in warn.call_args.args[2]
+        for i in (0, 2, 3, 4):
+            window.select_key(key_for(results[i]["path"]))
+            window.remove_selected()
+        assert not window.export_button.isEnabled()
+        with patch.object(QFileDialog, "getSaveFileName") as save:
+            window.export()
+            assert not save.called and window.status.text() == NO_POSITION
 
 
 def test_gui_timeline():
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        palette = {(22, 35, 63), (79, 141, 255), (255, 176, 32)}
-        for size in (16, 32, 48, 64):
-            image = make_logo(root, size)
-            assert (image.width(), image.height()) == (size, size)
-            assert image.transparency_get(0, 0) and image.get(size // 2, size // 2) in palette
-            blue = {(x, y) for x in range(size) for y in range(size // 2)
-                    if image.get(x, y) == (79, 141, 255)}
-            amber = {(x, size - 1 - y) for x in range(size) for y in range(size // 2, size)
-                     if image.get(x, y) == (255, 176, 32)}
-            assert blue and blue == amber
-            xs = sorted(x for x, y in blue if y == (size * 2 // 3 - 1) // 2)
-            gaps = [b - a - 1 for a, b in zip(xs, xs[1:]) if b > a + 1]
-            assert len(gaps) == 2 * min(5, 2 + size // 16) - 1 and len(set(gaps)) == 1
-            assert abs(xs[0] - (size - 1 - xs[-1])) <= 1
+    with gui() as window:
+        results = wedding_demo()
+        extra = dict(results[2], path=os.path.abspath("overlap.mov"), start=6)
+        window.sync_finished([*results, extra])
+        assert "2 groups placed by the recorder clock (real time gaps)" in window.status.text()
+        QApplication.processEvents()
+        timeline = window.timeline
+        plan = synco_core.build_tracks([*results, extra], 25)
+        assert list(timeline.headers) == [t["id"] for t in plan]
+        assert timeline.lanes == [(t["name"], t["kind"]) for t in plan] + [("Not synced", "missing")]
+        keys = [key_for(r["path"]) for r in results]
+        bars = timeline.bars
+        assert len(bars) == 14 and bars[key_for(extra["path"])].lane != bars[keys[2]].lane
+        assert [bars[k].color for k in (keys[0], keys[2], keys[8], keys[-2], keys[-1])] == [NAVY, BLUE, AMBER, GRAY, RED]
+        assert timeline.components == [(0, 140, 0, False), (164, 272, 1, True)]
+        assert bars[keys[-1]].width == 20 and bars[keys[-2]].lane == bars[keys[-1]].lane
+        window.search.setText("cama")
+        assert window.proxy.rowCount() == 7
+        window.search.setText("Rings")
+        assert window.proxy.rowCount() == 1
+        rect = timeline.bar_rect(bars[keys[2]])
+        QTest.mouseClick(timeline.viewport(), Qt.LeftButton, pos=rect.center().toPoint())
+        assert window.selected_keys() == {keys[2]} and timeline.selected == {keys[2]}
+        original = timeline.pps
+        anchor = rect.center().x()
+        timeline.set_zoom(12, anchor)
+        assert timeline.pps == 2 * original
+        assert abs(timeline.bar_rect(timeline.bars[keys[2]]).center().x() - anchor) <= 2
+        window.slider.setValue(24)
+        assert timeline.pps > 2 * original
+        timeline.fit()
+        assert timeline.pps == original and window.slider.value() == 0
+        timeline.viewport().grab()
+        assert keys[0] in timeline.waves
+        window.resize(1000, 640)
+        window.splitter.setSizes([420, 130])
+        QApplication.processEvents()
+        assert window.sync_button.isVisible() and window.export_button.isVisible()
+        assert all(widget.fontMetrics().inFont("S") for widget in (window.table, window.status))
+        window.select_key(keys[-1])
+        assert timeline.verticalScrollBar().value() > 0
+        for size in (16, 24, 32, 48, 64, 256):
+            assert QSize(size, size) in QApplication.windowIcon().availableSizes()
 
-        app = SyncoApp(root)
-        timeline = app.timeline
-        canvas = timeline.canvas
-        root.attributes("-alpha", 0)
-        root.deiconify()
-        root.update()
-        assert not timeline.winfo_ismapped()
-        base_min = root.minsize()
-        results, keys = [], []
 
-        def labels():
-            return [canvas.itemcget(item, "text") for item in canvas.find_withtag("lane")]
+def test_player_export():
+    for fps, frame, expected in ((25, 25 * 3661 + 13, "01:01:01:13"),
+                                 (29.97, 1798, "00:00:59:28"), (29.97, 1800, "00:01:00:00")):
+        assert frame_timecode(frame, fps) == expected
+    for count, shape in zip((1, 2, 4, 5, 9, 12), ((1, 1), (2, 1), (2, 2), (3, 2), (3, 3), (3, 3))):
+        assert grid_size(count) == shape
+    with gui() as window, tempfile.TemporaryDirectory() as temp:
+        assert not window.transport.isEnabled() and not window.viewer.tiles
+        results = wedding_demo()[:-2]
+        window.sync_finished(results)
+        tracks, timeline, grid = window.tracks, window.timeline, window.viewer
+        a, b = tracks[:2]
+        aid, bid = a["id"], b["id"]
+        assert list(grid.tiles) == [aid]
+        window.multi.click()
+        assert list(grid.tiles) == [aid, bid]
+        QTest.mouseClick(grid.tiles[bid].blank, Qt.LeftButton)
+        assert window.single.isChecked() and list(grid.tiles) == [bid]
+        window.multi.click()
+        header = timeline.headers[aid]
+        QTest.mouseDClick(header.name, Qt.LeftButton)
+        with patch.object(window, "start_worker") as work:
+            QTest.keyClicks(header.name, "Bride cam")
+            QTest.keyClick(header.name, Qt.Key_Return)
+            assert timeline.names[aid] == "Bride cam" and not work.called
+        QTest.keyClick(header.name, Qt.Key_F2)
+        QTest.keyClicks(header.name, "cancel")
+        QTest.keyClick(header.name, Qt.Key_Escape)
+        assert header.name.text() == "Bride cam"
+        QTest.keyClick(header.name, Qt.Key_F2)
+        header.name.clear()
+        QTest.keyClick(header.name, Qt.Key_Return)
+        assert header.name.text() == a["name"]
+        QTest.keyClick(header.name, Qt.Key_F2)
+        QTest.keyClicks(header.name, "Bride cam")
+        QTest.keyClick(header.name, Qt.Key_Return)
+        window.sync_finished(results)
+        header = timeline.headers[aid]
+        assert header.name.text() == "Bride cam" and grid.tiles[aid].label.text() == "Bride cam"
+        window.seek(108)
+        clip, local = clip_at(a, window.frame, 25)
+        assert clip["result"] is results[4] and local == 18
+        assert clip_at(b, window.frame, 25)[1] == 28
+        assert clip_at(a, 40 * 25, 25)[0] is None
+        assert clip_at(a, 44 * 25, 25) == (a["clips"][1], 0)
+        timeline.setFocus()
+        QTest.keyClick(timeline, Qt.Key_Right)
+        assert window.frame == 2701
+        QTest.keyClick(timeline, Qt.Key_Left, Qt.ShiftModifier)
+        assert window.frame == 2676
+        QTest.keyClick(timeline, Qt.Key_J)
+        assert window.frame == 2551
+        QTest.keyClick(timeline, Qt.Key_End)
+        assert window.frame == window.end_frame
+        QTest.keyClick(timeline, Qt.Key_Home)
+        assert window.frame == 0
+        x = timeline.gutter + round(12 * timeline.pps)
+        QTest.mouseClick(timeline.viewport(), Qt.LeftButton, pos=QPoint(x, 10))
+        assert abs(window.frame / 25 - 12) <= 1 / timeline.pps
+        header.findChild(QPushButton, "solo").click()
+        assert list(grid.tiles) == [aid]
+        header.findChild(QPushButton, "mute").click()
+        assert not grid.tiles
+        header.findChild(QPushButton, "solo").click()
+        assert list(grid.tiles) == [bid]
+        audio = tracks[2]["id"]
+        timeline.headers[audio].findChild(QPushButton, "solo").click()
+        assert active_tracks(tracks, "video", timeline.muted, timeline.solo) == [b]
+        assert Mixer(tracks, 25, timeline.muted, timeline.solo).gain_mask() == {audio}
+        root = Path(temp)
+        calls = []
+        registry = dict(synco_core.EXPORTERS)
+        title = next(iter(registry))
+        def capture(*args, **kwargs):
+            calls.append(kwargs)
+            return export_xmeml(*args, **kwargs)
 
-        def clip(folder, name, start, duration, component=None, score=80):
-            group = os.path.abspath(folder)
-            path = os.path.join(group, name)
-            key = os.path.normcase(path)
-            video = name.endswith(".mov")
-            info = dict(path=path, group=group, has_audio=True, has_video=video, duration=duration)
-            app.clips[key] = info
-            app.tree.insert("", "end", iid=key)
-            keys.append(key)
-            results.append(dict(path=path, group=group, info=info, start=start, component=component,
-                                confidence=score, reference=not video and start is not None))
+        def choose(dialog):
+            assert list(dialog.formats) == list(registry) and not dialog.skip.isChecked()
+            assert dialog.preview.item(0, 0).text() == "Bride cam"
+            dialog.preview.item(1, 0).setText("Groom cam")
+            assert timeline.headers[bid].name.text() == "Groom cam"
+            dialog.skip.click()
+            assert dialog.preview.rowCount() == len(tracks) - 1
+            for check in dialog.formats.values():
+                check.setChecked(True)
+            dialog.path.setText(str(root / "wedding.xml"))
+            return QDialog.Accepted
 
-        clip("B", "later.mov", 44, 8, 1)
-        clip("Recorder", "rec.wav", 0, 30, 0)
-        clip("A", "a.mov", 2, 12, 0)
-        clip("B", "earlier.mov", 5, 14, 0, 15)
-        clip("A", "unmatched.mov", None, 40)
-        clip("A", "silent.mov", None, 20)
-        app.sync_finished(results)
-        root.update()
-        assert timeline.winfo_ismapped()
-        assert labels() == ["Recorder", "B", "A", "Not synced"]
-        assert len(canvas.find_withtag("bar")) == len(results)
-        bars = [timeline.bars[key] for key in keys]
-        assert [canvas.itemcget(b, "fill") for b in bars] == [
-            "#2f6fde", "#1b3f8f", "#2f6fde", "#d9a300", "#b8b8b8", "#b8b8b8"]
-        coords = [canvas.coords(b) for b in bars]
-        assert coords[3][0] < coords[0][0] and coords[3][1] == coords[0][1]
-        assert coords[4][0] == coords[1][0] and coords[4][2] == coords[5][0]
-        assert coords[1][2] < canvas.coords("separator")[0] < coords[0][0]
-        assert {"group 1", "group 2"} <= {timeline.ruler.itemcget(i, "text")
-                                         for i in timeline.ruler.find_all() if timeline.ruler.type(i) == "text"}
-
-        x, y = round(coords[3][0] + 6), round((coords[3][1] + coords[3][3]) / 2)
-        canvas.event_generate("<Motion>", x=x, y=y)
-        assert all(s in app.detail.get() for s in ("earlier.mov", " |  B  | ", "0:00:05.000", "synced"))
-        canvas.event_generate("<Button-1>", x=x, y=y)
-        canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
-        root.update()
-        assert app.tree.selection() == (keys[3],) and app.tree.focus() == keys[3]
-        canvas.event_generate("<Motion>", x=2, y=y)
-        assert app.detail.get() == results[3]["path"]
-        app.tree.selection_set(keys[2])
-        root.update()
-        assert canvas.itemcget(bars[2], "outline") == "#ff7a00"
-        assert float(canvas.itemcget(bars[2], "width")) == 2 and not canvas.itemcget(bars[3], "outline")
-        app.remove_button.invoke()
-        root.update()
-        assert set(timeline.bars) == set(keys) - {keys[2]}
-
-        for i in range(9):
-            clip(f"Extra{i}", f"{i}.mov", i, 1, 0)
-        app.sync_finished([r for r in results if os.path.normcase(r["path"]) in app.clips])
-        w, h = base_min
-        root.geometry(f"{w}x{h}")
-        root.update()
-        assert len(timeline.lanes) == 12 and timeline.scroll.winfo_ismapped()
-        assert canvas.winfo_height() in range(timeline.row_height, 6 * timeline.row_height + 1, timeline.row_height)
-        canvas.yview_moveto(0)
-        canvas.event_generate("<MouseWheel>", delta=-120)
-        assert canvas.yview()[0] > 0
-        canvas.yview_moveto(1)
-        app.tree.selection_set(keys[1])
-        root.update()
-        assert canvas.yview()[0] == 0
-        app.tree.selection_set(keys[-1])
-        root.update()
-        bar = canvas.coords(timeline.bars[keys[-1]])
-        assert canvas.canvasy(0) <= bar[1] < bar[3] <= canvas.canvasy(canvas.winfo_height())
-        app.tree.yview_moveto(0)
-        second = app.tree.bbox(app.tree.get_children()[1])
-        assert second and second[1] + second[3] <= app.tree.winfo_height()
-        h = root.winfo_height()
-        assert root.minsize() == (w, h)
-        for widget in (app.cancel_button, app.sync_button, app.export_button, app.progress, app.status_label):
-            x, y = widget.winfo_rootx() - root.winfo_rootx(), widget.winfo_rooty() - root.winfo_rooty()
-            assert widget.winfo_ismapped() and widget.winfo_width() >= widget.winfo_reqwidth()
-            assert 0 <= x < x + widget.winfo_width() <= w and 0 <= y < y + widget.winfo_height() <= h
-        with patch("synco_app.messagebox.askokcancel", return_value=True):
-            current = app.results
-            extra = dict(app.clips[keys[1]], path=os.path.abspath("extra.wav"))
-            app.media_added(([(os.path.normcase(extra["path"]), extra)], []))
-            root.update()
-            assert app.results is None and not timeline.winfo_ismapped()
-            app.sync_finished([*current, dict(path=extra["path"], group=extra["group"], info=extra, start=None)])
-            app.clear_button.invoke()
-        root.update()
-        assert not timeline.winfo_ismapped() and not canvas.find_withtag("bar")
-        assert root.minsize() == base_min
-
-        root.geometry(f"{app.pixels(960)}x{app.pixels(550)}")
-        results.clear()
-        keys.clear()
-        clip("Camera", "first.mov", 13, 10, 0)
-        clip("Camera", "next.mov", 27, 30, 1)
-        results[0]["clock"], results[1]["clock"] = False, True
-        app.sync_finished(results)
-        root.update()
-        assert "2 groups placed by the recorder clock" in app.status.get()
-        assert "group 2 (clock)" in [timeline.ruler.itemcget(i, "text") for i in timeline.ruler.find_all()
-                                     if timeline.ruler.type(i) == "text"]
-        assert labels() == ["Camera"] and (timeline.origin, timeline.duration) == (13, 44)
-        before = [canvas.coords(timeline.bars[k])[::2] for k in keys]
-        clip("Camera", "broken.mov", None, 60)
-        results[-1]["error"] = "unreadable"
-        clip("Camera", "empty.mov", None, 0)
-        for i in range(30):
-            clip("Camera", f"long{i}.mov", None, 600)
-        app.sync_finished(results)
-        root.update()
-        for key, bounds in zip(keys, before):
-            assert all(abs(a - b) <= 1 for a, b in zip(canvas.coords(timeline.bars[key])[::2], bounds))
-        grey_end = canvas.coords(timeline.bars[keys[-1]])[2]
-        for key in keys[2:4]:
-            item = timeline.bars[key]
-            left, top, right, bottom = canvas.coords(item)
-            assert left == grey_end and right - left == app.pixels(10)
-            assert right <= before[1][1] + 1 and canvas.itemcget(item, "fill") == "#b00020"
-            x, y = round((left + right) / 2), round((top + bottom) / 2)
-            canvas.event_generate("<Motion>", x=x, y=y)
-            canvas.event_generate("<Button-1>", x=x, y=y)
-            canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
-            root.update()
-            assert app.tree.selection() == (key,)
-            grey_end = right
-        app.tree.selection_set(keys[0])
-        app.remove_selected()
-        root.update()
-        assert (timeline.origin, timeline.duration) == (27, 30)
-        assert canvas.coords(timeline.bars[keys[1]])[0] == timeline.gutter
-        ticks = [timeline.ruler.coords(i)[0] for i in timeline.ruler.find_all()
-                 if timeline.ruler.type(i) == "line"]
-        assert ticks and ticks[0] > timeline.gutter
-
-        app.tree.selection_set(app.tree.get_children())
-        app.remove_selected()
-        results.clear()
-        keys.clear()
-        for i, (start, duration) in enumerate(((0, 100), (20, 10), (0, 100))):
-            clip("Camera", f"overlap{i}.mov", start, duration, i)
-        app.sync_finished(results)
-        root.update()
-        boxes = [canvas.bbox(timeline.bars[k]) for k in keys]
-        assert len({b[1] for b in boxes}) == len(set(boxes)) == 3 and labels() == ["Camera"]
-        groups = [timeline.ruler.itemcget(i, "text") for i in timeline.ruler.find_all()
-                  if timeline.ruler.type(i) == "text"]
-        assert [s for s in groups if s.startswith("group ")] == ["group 1", "group 2"]
-        clip("Camera", "audio.wav", 0, 100, 0)
-        app.sync_finished(results)
-        root.update()
-        assert labels() == ["Camera (audio)", "Camera (video)"]
-        long_label = "Recorder/" * 10 + "Camera (video)"
-        head, tail = timeline.lane_label(long_label).split("…")
-        assert head and tail and long_label.startswith(head) and long_label.endswith(tail)
-
-        chip_count = canvas.winfo_width() // app.pixels(10) + 1
-        for i in range(chip_count):
-            clip("Camera", f"empty{i}.mov", None, 0)
-        app.sync_finished(results)
-        root.update()
-        assert labels().count("Not synced") == 1
-        app.tree.selection_set(keys[-1])
-        root.update()
-        left, top, right, bottom = canvas.coords(timeline.bars[keys[-1]])
-        assert timeline.gutter <= left < right <= canvas.winfo_width()
-        assert canvas.canvasy(0) <= top < bottom <= canvas.canvasy(canvas.winfo_height())
-    finally:
-        root.withdraw()
-        root.destroy()
+        with (patch.dict(synco_core.EXPORTERS, {title: (".xml", capture)}),
+              patch.object(ExportDialog, "exec", choose),
+              patch.object(QMessageBox, "exec", return_value=QMessageBox.Ok)):
+            window.export()
+            wait_worker(window)
+        assert calls[0]["names"] == {aid: "Bride cam", bid: "Groom cam"} and calls[0]["skip"] == {aid}
+        assert {p.suffix for p in root.iterdir()} == {ext for ext, _ in registry.values()}
+        media = ET.parse(root / "wedding.xml").find("sequence/media")
+        assert len(media.findall("video/track")) == 1 and len(media.findall("audio/track")) == len(tracks) - 2
+        assert (root / "wedding_Groom cam.edl").exists() and not (root / "wedding_Bride cam.edl").exists()
+        assert window.settings.value("exportFolder") == str(root)
+        many = [dict(results[2], group=f"Camera {i}", path=f"camera{i}.mov") for i in range(12)]
+        window.sync_finished(many)
+        assert len(grid.tiles) == 9 and window.extra_cameras.text() == "+3"
 
 
 def test_gui_drop_keys():
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        app = SyncoApp(root)
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp) / "camera"
-            card = folder / "card1"
-            card.mkdir(parents=True)
-            clip, loose = card / "clip.wav", Path(temp) / "audio.wav"
-            clip.touch()
-            loose.touch()
-            with (patch.object(app, "start_worker", lambda label, work, done: done(work())),
-                  patch("synco_core.probe", side_effect=lambda p: dict(path=p, has_audio=True))):
-                root.after_cancel(app.poll_timer)
-                app.events.put(("drop", [folder, loose]))
-                app.poll_events()
-            keys = app.tree.get_children()
-            assert len(keys) == 2
-            assert [(i["path"], i["group"]) for i in app.clips.values()] == [
-                (str(clip), str(folder)), (str(loose), str(loose.parent))]
-            root.deiconify()
-            root.update()
-            app.tree.focus_force()
-            root.update()
-            root.withdraw()
-            root.update()
-            app.tree.selection_set(keys[0])
-            root.update()
-            assert app.detail.get() == str(clip)
-            app.tree.event_generate("<Control-a>")
-            root.update()
-            assert app.tree.selection() == keys
-            with patch("synco_core.DEFAULT_FPS", 50):
-                app.results = [dict(path=str(clip), start=0, info={"has_video": False})]
-                app.update_auto_fps()
-                assert app.fps.get() == "Auto (50)"
-                with (patch("synco_app.filedialog.asksaveasfilename", return_value="cut.xml"),
-                      patch.object(app, "start_worker", side_effect=lambda label, work, done: work()),
-                      patch("synco_core.export_xmeml") as export,
-                      patch("synco_app.ET.parse")):
-                    app.export()
-                    assert export.call_args.args[2] == 50
-            with patch.object(app, "sync") as sync_action:
-                app.sync_button.configure(command=sync_action)
-                app.tree.event_generate("<Return>")
-                sync_action.assert_called_once()
-                app.busy = True
-                app.update_controls()
-                app.tree.event_generate("<Return>")
-                app.tree.event_generate("<Delete>")
-                root.update()
-                sync_action.assert_called_once()
-                assert app.tree.selection() == keys
-            app.busy = False
-            app.update_controls()
-            app.tree.event_generate("<Delete>")
-            root.update()
-            assert not app.tree.get_children() and not app.clips and not app.detail.get()
-    finally:
-        root.destroy()
+    with gui() as window:
+        results = wedding_demo()
+        window.sync_finished(results)
+        window.table.setFocus()
+        QTest.keyClick(window.table, Qt.Key_A, Qt.ControlModifier)
+        assert len(window.selected_keys()) == len(results)
+        with patch.object(window, "start_worker") as work:
+            QTest.keyClick(window.table, Qt.Key_Return)
+            work.assert_called_once()
+            window.busy, window.cancellable = True, True
+            window.update_controls()
+            QTest.keyClick(window.table, Qt.Key_Return)
+            QTest.keyClick(window.table, Qt.Key_Delete)
+            assert work.call_count == 1 and len(window.clips) == len(results)
+        window.busy = False
+        window.update_controls()
+        QTest.keyClick(window.table, Qt.Key_Delete)
+        assert not window.clips and window.placeholder.isVisible()
+        window.resize(1000, 698)
+        window.splitter.setSizes([340, 250])
+        QApplication.processEvents()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+            window.close()
+        other = SyncoApp(window.settings)
+        other.show()
+        QApplication.processEvents()
+        assert other.size() == window.size() and other.splitter.sizes() == window.splitter.sizes()
+        other.close()
+
+
+def test_project_edits():
+    with gui() as w, tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        original = root / "original"
+        media = original / "audio"
+        media.mkdir(parents=True)
+        results = []
+        for name, start in (("first", 2.0), ("second", None)):
+            path = media / (name + ".wav")
+            path.touch()
+            info = dict(path=str(path), has_video=False, has_audio=True, duration=10, channels=1,
+                        sample_rate=8000, fps=None)
+            results.append(dict(info=info, path=str(path), group=str(media), start=start, confidence=None,
+                                envelope=np.array([0, .25, 1], np.float16)))
+        first, second = results
+        w.sync_finished(results)
+        w.fps.setCurrentText("25")
+        t = w.timeline
+        key, unsynced = (key_for(r["path"]) for r in results)
+        w.select_key(key)
+        w.timeline.setFocus()
+        QTest.keyClick(t, Qt.Key_Right, Qt.AltModifier)
+        assert first["start"] == 2 + 1 / 25
+        QTest.keyClick(t, Qt.Key_Right, Qt.AltModifier | Qt.ShiftModifier)
+        assert abs(first["start"] - 2.44) < 1e-9 and w.model.rows[0].values[7] == "synced (nudged +11f)"
+        QTest.keyClick(t, Qt.Key_Z, Qt.ControlModifier)
+        assert first["start"] == 2 + 1 / 25
+        QTest.keyClick(t, Qt.Key_Z, Qt.ControlModifier)
+        assert first["start"] == 2
+        QTest.keyClick(t, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+        assert first["start"] == 2 + 1 / 25
+
+        def drag(start, finish, modifier=Qt.NoModifier):
+            QTest.mousePress(t.viewport(), Qt.LeftButton, modifier, start)
+            QTest.mouseMove(t.viewport(), finish)
+            QTest.mouseRelease(t.viewport(), Qt.LeftButton, modifier, finish)
+
+        start = t.bar_rect(t.bars[key]).center().toPoint()
+        finish = start + QPoint(round(t.pps), 0)
+        drag(start, finish)
+        assert first["start"] == 2 + 1 / 25
+        drag(start, finish, Qt.AltModifier)
+        assert first["start"] == 3 + 1 / 25 and abs(first["nudge"] - 1.04) < 1e-8
+        start = t.bar_rect(t.bars[unsynced]).topLeft().toPoint() + QPoint(4, 8)
+        drag(start, QPoint(t.gutter + round(6 * t.pps) + 4, t.ruler + 15))
+        assert second["start"] == 6 and second["manual"]
+        assert w.model.rows[1].values[5:8] == ("manual", "", "placed manually")
+        w.undo_stack.undo()
+        assert second["start"] is None and not second.get("manual")
+        w.undo_stack.redo()
+        export_xmeml(w.results, root / "manual.xml", 25)
+        assert ET.parse(root / "manual.xml").findtext(".//clipitem[name='second.wav']/start") == "150"
+        tid = w.tracks[0]["id"]
+        w.rename_track(tid, "主 Mic")
+        for toggle in ("mute", "solo"):
+            t.headers[tid].findChild(QPushButton, toggle).click()
+        w.sequence.setText("Take α")
+        w.set_mode(True)
+        w.seek(5)
+        t.set_zoom(24)
+        t.horizontalScrollBar().setValue(70)
+        view = w.timeline_view()
+        path = original / "edit.synco"
+        assert w.modified and w.save_project(path) and w.windowTitle() == "Synco - edit"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["format"] == "synco-project" and data["version"] == 1
+        assert isinstance(data["clips"][0]["result"]["envelope"], str)
+        w.move_clip(key, 5)
+        assert w.modified
+        w.undo_stack.undo()
+        assert not w.modified
+        w.sequence.setText("unsaved")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel) as ask:
+            w.new_project()
+            assert ask.called and w.sequence.text() == "unsaved"
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+            w.new_project()
+        assert not w.clips and not w.modified
+        moved = original.rename(root / "moved")
+        path = moved / "edit.synco"
+        assert w.open_project(path)
+        assert list(w.clips) == [key_for(moved / "audio" / name) for name in ("first.wav", "second.wav")]
+        assert w.timeline_view() == view and w.frame == 125 and w.multi.isChecked()
+        assert w.fps.currentText() == "25" and w.sequence.text() == "Take α"
+        assert t.names == {w.tracks[0]["id"]: "主 Mic"} and t.muted == t.solo == set(t.names)
+        assert w.results[1]["manual"] and w.results[0]["start"] == first["start"]
+        np.testing.assert_array_equal(w.results[0]["envelope"], first["envelope"])
+        folder = (moved / "audio").rename(root / "relocated")
+        with patch.object(w, "locate_missing", return_value=str(folder)) as locate:
+            assert w.open_project(path) and len(locate.call_args.args[0]) == 2
+        assert all(Path(i["path"]).parent == folder for i in w.clips.values()) and w.modified
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Save):
+            assert w.maybe_save() and not w.modified
+        w.sequence.setText("recover this edit")
+        assert w.autosave_timer.interval() == 120000
+        w.autosave_timer.timeout.emit()
+        backup = w.autosave_path()
+        assert backup.is_file() and w.modified
+        os.utime(backup, (path.stat().st_mtime + 5,) * 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as ask:
+            other = SyncoApp(w.settings)
+            other.show()
+            QApplication.processEvents()
+            assert ask.call_count == 1 and other.modified and other.project_path == path
+            assert other.sequence.text() == "recover this edit" and other.save_project()
+        other.close()
+        assert not backup.exists()
 
 
 def rms(x):
@@ -1138,7 +1235,10 @@ def test_cli():
         assert ok.returncode == 0 and ET.parse(out).find(".//clipitem") is not None, ok.stderr
         assert ET.parse(out).findtext("sequence/rate/timebase") == "25"
         out.unlink()
-        assert run("-o", out, media, copy).returncode == 0 and out.is_file()
+        disabled = root / "disabled"
+        with patch.dict(os.environ, SYNCO_CACHE_DIR=str(disabled)):
+            assert run("--no-cache", "-o", out, media, copy).returncode == 0 and out.is_file()
+        assert not disabled.exists()
         card = folder / "card"
         card.mkdir()
         copy = copy.rename(card / copy.name)
@@ -1160,7 +1260,149 @@ def test_cli():
             assert last_row.endswith("\tsynced") and out.name in error
 
 
-if __name__ == "__main__":
+def test_analysis_cache():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        folder = root / "cache"
+        signal = speech(np.random.default_rng(42), 14, SR)
+        paths = [root / f"{i}.wav" for i in range(4)]
+        for path, samples in zip(paths, [signal, signal[SR:5*SR], signal[7*SR:11*SR], signal[3*SR:8*SR]]):
+            wav(path, samples, SR)
+
+        def equal(left, right):
+            for a, b in zip(left, right, strict=True):
+                assert a.keys() == b.keys()
+                for key in a:
+                    if key == "envelope":
+                        np.testing.assert_array_equal(a[key], b[key])
+                    else:
+                        assert a[key] == b[key], (key, a[key], b[key])
+
+        with (patch.dict(os.environ, SYNCO_CACHE_DIR=str(folder)),
+              patch.object(subprocess, "Popen", wraps=subprocess.Popen) as run):
+            serial = sync(paths, cache=False, workers=1)
+            assert not folder.exists()
+            equal(serial, sync(paths, cache=False))
+            equal(serial, sync(paths))
+            run.reset_mock()
+            equal(serial, sync(paths, workers=1))
+            assert not run.called
+            stat = paths[1].stat()
+            os.utime(paths[1], ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+            equal(serial, sync(paths))
+
+            def decodes():
+                return [args[0][args[0].index("-i") + 1] for args, _ in run.call_args_list if args[0][0] == FFMPEG]
+
+            assert decodes() == [paths[1]]
+            base = synco_cache.entry(folder, paths[0], SR)
+            for ext in (".audio.npy", ".envelope.npy", ".json"):
+                file = base.with_suffix(ext)
+                if ext == ".audio.npy":
+                    data = bytearray(file.read_bytes())
+                    data[-1] ^= 1
+                    file.write_bytes(data)
+                elif ext == ".envelope.npy":
+                    file.unlink()
+                else:
+                    file.write_text("{")
+                run.reset_mock()
+                equal(serial, sync(paths))
+                assert decodes() == [paths[0]]
+                run.reset_mock()
+                equal(serial, sync(paths))
+                assert not run.called
+            keep = sum(p.stat().st_size for p in folder.glob(base.name + ".*"))
+            unrelated = folder / "other.npy"
+            unrelated.write_bytes(b"keep")
+            sync(paths[:1], cache_limit=keep)
+            assert synco_cache.trim(folder) == keep and base.with_suffix(".json").exists()
+            assert unrelated.read_bytes() == b"keep"
+
+        with gui() as window, patch.dict(os.environ):
+            os.environ.pop("SYNCO_CACHE_DIR", None)
+
+            def edit(dialog):
+                dialog.findChild(QLineEdit).setText(str(folder))
+                dialog.findChild(QLineEdit).editingFinished.emit()
+                clear = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("Clear cache"))
+                assert clear.isEnabled() and "MB" in clear.text()
+                clear.click()
+                assert not clear.isEnabled() and unrelated.exists()
+                dialog.findChild(QDoubleSpinBox).setValue(.25)
+                return QDialog.Accepted
+
+            with patch.object(QDialog, "exec", edit):
+                window.preferences_action.trigger()
+            assert synco_cache.preferences(window.settings) == dict(cache_dir=str(folder), cache_limit=250_000_000)
+
+
+def test_load_budget():
+    active = peak = 0
+    lock = threading.Lock()
+    workers = min(2, os.cpu_count() or 1)
+    together = threading.Event()
+
+    def load(*args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if peak == workers:
+                together.set()
+        assert together.wait(timeout=2)
+        time.sleep(.01)
+        with lock:
+            active -= 1
+        return np.zeros(SR, dtype=np.float32)
+
+    info = dict(duration=1, has_audio=True, has_video=False)
+    with (patch("synco_core.probe", return_value=info), patch("synco_core.load_audio", side_effect=load),
+          patch("synco_core._LOAD_BYTES", workers * 3 * SR * 4)):
+        results = sync(["input.wav"] * 8, cache=False)
+    assert peak == workers and all("error" not in r for r in results)
+
+
+def test_parallel_cancel():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "slow.wav"
+        wav(path, np.ones(SR), SR)
+        processes = []
+        popen = subprocess.Popen
+        workers = min(2, os.cpu_count() or 1)
+
+        def slow(args, **kwargs):
+            if args[0] != FFMPEG:
+                return popen(args, **kwargs)
+            index = args.index("-i")
+            proc = popen([*args[:index], "-re", "-stream_loop", "-1", *args[index:]], **kwargs)
+            processes.append(proc)
+            return proc
+
+        deadline = time.monotonic() + 8
+        requested = None
+
+        def cancel(done, total, message):
+            nonlocal requested
+            assert time.monotonic() < deadline
+            if len(processes) == workers:
+                assert all(p.poll() is None for p in processes)
+                requested = time.monotonic()
+                raise Cancelled()
+
+        with patch.object(subprocess, "Popen", side_effect=slow):
+            try:
+                sync([path] * 12, cancel, cache=False, workers=workers)
+            except Cancelled:
+                assert time.monotonic() - requested < 1
+            else:
+                assert False, "cancel did not propagate"
+            for proc in processes:
+                assert proc.wait(timeout=1) != 0
+            assert len(processes) == workers
+
+
+def main():
     began = time.perf_counter()
     assert _pathurl(Path(r"\\nas01\projects\cam A\C0001.MP4")) == "file://nas01/projects/cam%20A/C0001.MP4"
     test_offsets()
@@ -1170,12 +1412,17 @@ if __name__ == "__main__":
     test_recorder_clock_placement()
     test_recorder_blocks()
     test_batch()
+    test_analysis_cache()
+    test_load_budget()
+    test_parallel_cancel()
     test_single_camera()
     test_track_layout()
     test_gui_groups()
     test_gui_feedback()
     test_gui_timeline()
+    test_player_export()
     test_gui_drop_keys()
+    test_project_edits()
     test_export_rates()
     test_recorder_media()
     test_audio_channel_selection()
@@ -1190,3 +1437,8 @@ if __name__ == "__main__":
     test_hum()
     print(f"Runtime {time.perf_counter() - began:.2f} s")
     print("ALL OK")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as cache, patch.dict(os.environ, SYNCO_CACHE_DIR=cache):
+        main()

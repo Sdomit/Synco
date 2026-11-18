@@ -1,30 +1,111 @@
-import ctypes
 import os
-import queue
 import re
 import subprocess
 import sys
 import threading
-import tkinter as tk
-import xml.etree.ElementTree as ET
+import tempfile
+import logging
 from collections import Counter
-from ctypes import wintypes
-from math import ceil, floor, isqrt
+from dataclasses import dataclass
+from functools import lru_cache
+from html import escape
+from math import ceil, floor
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from tkinter import font as tkfont
+
+import numpy as np
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QObject, QPointF, QRectF,
+                            QSettings, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
+                           QPen, QPixmap, QPixmapCache, QPolygonF, QShortcut, QUndoCommand, QUndoStack)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox, QComboBox,
+                               QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout,
+                               QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QSlider, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QToolBar,
+                               QToolTip, QVBoxLayout, QWidget)
 
 import synco_core
+import synco_cache
+import synco_project
+import synco_tools as tools
+import synco_update
+from synco_playback import AudioTransport, CameraGrid, frame_timecode
 
-
+BG, PANEL, RAISED, BORDER = "#1e1f22", "#26272b", "#2f3036", "#3a3b41"
+TEXT, MUTED, BLUE, AMBER, RED, NAVY = "#e6e6e6", "#9a9ca3", "#4f8dff", "#ffb020", "#ff5c5c", "#2a4f9e"
+GRAY = "#50535d"
 IDLE_HINT = ("Add one folder per camera plus the recorder audio. "
              "Clips in the same folder are treated as one camera.")
 NO_POSITION = "Nothing to export - no clip has a sync position"
 FPS_CHOICES = ("23.976", "24", "25", "29.97", "30", "50", "59.94", "60")
+COLUMNS = ("Name", "Folder", "Type", "Duration", "Start", "Confidence", "Group", "Status", "Drift")
+QSS = """
+QWidget { color: #e6e6e6; }
+QMainWindow, QAbstractScrollArea, QStatusBar { background: #1e1f22; }
+QToolBar, QFrame#panel, QFrame#section, QMessageBox, QMenu, QComboBox QAbstractItemView {
+    background: #26272b; }
+QToolBar { border: 0; border-bottom: 1px solid #3a3b41; spacing: 4px; padding: 8px; }
+QToolBar::separator { background: #3a3b41; width: 1px; margin: 6px 4px; }
+QFrame#section { border-bottom: 1px solid #3a3b41; }
+QLabel#wordmark { font-size: 19pt; font-weight: 700; padding-right: 8px; }
+QLabel#heading { font-size: 11pt; font-weight: 600; }
+QLabel#secondary { color: #9a9ca3; }
+QPushButton, QLineEdit, QComboBox { border: 1px solid #3a3b41; border-radius: 6px;
+    padding: 4px 8px; min-height: 20px; background: #2f3036; }
+QPushButton:hover, QComboBox:hover { background: #383a42; border-color: #51545e; }
+QPushButton:pressed { background: #232429; }
+QPushButton:checked { background: #2a4f9e; color: white; border-color: #4f8dff; }
+QPushButton#mute:checked { background: #ffb020; color: #201a10; border-color: #ffb020; }
+QPushButton#solo:checked { background: #4f8dff; color: #101d35; border-color: #4f8dff; }
+QFrame#track QPushButton { padding: 0; min-height: 19px; border-radius: 3px; }
+QFrame#track QLineEdit { padding: 2px; min-height: 18px; }
+QFrame#track QLineEdit:read-only { border: none; background: transparent; }
+QFrame#track[selected="true"] { background: #30394a; }
+QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #4f8dff; }
+QPushButton#primary { background: #4f8dff; color: #101d35; font-weight: 700; border-color: #4f8dff; }
+QPushButton#primary:hover { background: #70a3ff; }
+QPushButton:disabled, QPushButton#primary:disabled { background: #292a2e; color: #757781; border-color: #36373d; }
+QLineEdit, QComboBox { background: #202125; selection-background-color: #2a4f9e; }
+QComboBox { padding-right: 20px; }
+QComboBox::drop-down { width: 20px; border: 0; }
+QComboBox::down-arrow { image: none; }
+QComboBox QAbstractItemView, QMenu { border: 1px solid #474950; padding: 4px; selection-background-color: #2a4f9e; }
+QMenu::item { padding: 6px 16px; border-radius: 4px; }
+QMenu::item:selected { background: #2a4f9e; }
+QTableView { background: #26272b; alternate-background-color: #292a2e; border: 0;
+    selection-background-color: #304a74; selection-color: #ffffff; outline: 0; }
+QTableView::item { padding: 0 6px; border: none; }
+QTableView::item:selected { border-bottom: 1px solid #4f8dff; }
+QHeaderView, QTableCornerButton::section { background: #202125; border: 0; }
+QHeaderView::section { background: #202125; color: #aeb0b8; border: 0;
+    border-bottom: 1px solid #3a3b41; padding: 6px 8px; font-weight: 600; }
+QFrame#card { background: #2b2c31; border: 1px solid #3a3b41; border-radius: 8px; }
+QSplitter::handle { background: #151619; height: 4px; }
+QSplitter::handle:hover { background: #4f8dff; }
+QScrollBar { background: #202125; border: none; }
+QScrollBar:vertical { width: 12px; } QScrollBar:horizontal { height: 12px; }
+QScrollBar::handle { background: #555760; border-radius: 4px; margin: 2px; }
+QScrollBar::handle:vertical { min-height: 24px; } QScrollBar::handle:horizontal { min-width: 24px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QSlider::groove:horizontal { height: 4px; background: #43454d; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #4f8dff; border-radius: 2px; }
+QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; background: #97baff; }
+QProgressBar { border: none; background: #3a3b41; border-radius: 3px; }
+QProgressBar::chunk { background: #4f8dff; border-radius: 3px; }
+QToolTip { background: #31333a; color: #e6e6e6; border: 1px solid #52545c; padding: 4px; }
+QStatusBar { border-top: 1px solid #3a3b41; padding: 4px 8px; }
+QStatusBar::item { border: none; }
+QFrame#drop { background: transparent; border: 3px solid #4f8dff; }
+"""
 
 
 class Cancelled(Exception):
     pass
+
+
+def key_for(path):
+    return os.path.normcase(os.path.abspath(path))
 
 
 def last_error(error):
@@ -44,599 +125,1969 @@ def timecode(seconds, milliseconds=False):
     return f"{clock}.{fraction:03d}" if milliseconds else clock
 
 
-def make_logo(root, size):
-    image = tk.PhotoImage(master=root, width=size, height=size)
-    radius = max(1, size // 5)
-    for y in range(size):
-        dy = max(0, radius - 1 - min(y, size - 1 - y))
-        inset = radius - isqrt(radius * radius - dy * dy)
-        image.put("#16233f", to=(inset, y, size - inset, y + 1))
+def make_logo(size):
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#16233f"))
+    p.drawRoundedRect(QRectF(0, 0, size, size), size / 5, size / 5)
     half = min(5, 2 + size // 16)
-    n = 2 * half
-    span = size - 2 * (size // 8)
-    pitch = span // n
-    width = max(1, pitch * 2 // 3)
-    margin = (size - (n - 1) * pitch - width) // 2
-    pattern = (2, 5, 3, 4, 2)
-    for i in range(n):
-        x = margin + i * pitch
-        height = max(1, pattern[min(i, n - 1 - i)] * size // 20)
-        top = (size * 2 // 3 - height) // 2
-        for y, color in ((top, "#4f8dff"), (size - top - height, "#ffb020")):
-            image.put(color, to=(x, y, x + width, y + height))
-    return image
+    pitch = size * .78 / (2 * half)
+    for i in range(2 * half):
+        h = (2, 5, 3, 4, 2)[min(i, 2 * half - 1 - i)] * size / 20
+        top = size / 3 - h / 2
+        for y, color in ((top, BLUE), (size - top - h, AMBER)):
+            p.fillRect(QRectF(size * .11 + (i + .15) * pitch, y, pitch * .7, h), QColor(color))
+    p.end()
+    return pix
 
 
-def ruler_step(interval):
-    unit = 1
-    while True:
-        for multiple in (1, 2, 5, 10, 15, 30):
-            if unit * multiple >= interval:
-                return unit * multiple
-        unit *= 60
+@lru_cache(maxsize=64)
+def icon(name, color=MUTED):
+    pix = QPixmap(40, 40)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.scale(2, 2)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(color), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    strokes = {
+        "files": [[(5,2),(12,2),(16,6),(16,17),(5,17),(5,2)], [(11,2),(11,7),(16,7)],
+                  [(8,11),(13,11)], [(10.5,8.5),(10.5,13.5)]],
+        "folder": [[(2,5),(8,5),(10,7),(18,7),(18,16),(2,16),(2,5)]],
+        "remove": [[(5,10),(15,10)]], "clear": [[(4,5),(16,5)],[(8,3),(12,3)],
+                  [(6,5),(7,17),(13,17),(14,5)]],
+        "sync": [[(2,10),(5,10),(7,5),(10,16),(13,3),(15,10),(18,10)]],
+        "export": [[(10,12),(10,2)],[(6,6),(10,2),(14,6)],[(3,11),(3,17),(17,17),(17,11)]],
+        "video": [[(3,5),(13,5),(13,15),(3,15),(3,5)],[(13,9),(18,6),(18,14),(13,11)]],
+        "audio": [[(5,10),(5,12),(7,15),(10,16),(13,15),(15,12),(15,10)],[(10,16),(10,18)]],
+        "media": [[(2,4),(18,4),(18,16),(2,16),(2,4)],[(7,4),(7,16)]],
+        "timeline": [[(2,4),(18,4)],[(3,9),(10,9)],[(8,14),(17,14)]],
+        "search": [[(12,12),(17,17)]], "missing": [[(10,4),(10,11)],[(10,14),(10,15)]],
+        "play": [[(6,3),(16,10),(6,17),(6,3)]], "pause": [[(7,4),(7,16)],[(13,4),(13,16)]],
+        "stop": [[(4,4),(16,4),(16,16),(4,16),(4,4)]],
+        "start": [[(4,4),(4,16)],[(15,4),(7,10),(15,16),(15,4)]],
+        "end": [[(16,4),(16,16)],[(5,4),(13,10),(5,16),(5,4)]],
+    }
+    for line in strokes.get(name, []):
+        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in line]))
+    if name == "audio":
+        p.drawRoundedRect(QRectF(7, 2, 6, 11), 3, 3)
+    if name == "search":
+        p.drawEllipse(QRectF(3, 3, 10, 10))
+    if name == "dot":
+        p.setBrush(QColor(color))
+        p.drawEllipse(QRectF(6, 6, 8, 8))
+    p.end()
+    pix.setDevicePixelRatio(2)
+    return QIcon(pix)
 
 
-class Timeline(ttk.Frame):
-    def __init__(self, table, app):
-        super().__init__(table.master)
-        self.table = table
-        self.app = app
-        self.px = app.pixels
-        self.font = tkfont.Font(root=self, font=("Segoe UI", 9))
-        self.row_height = self.font.metrics("linespace") + self.px(8)
-        self.gutter = self.px(128)
-        self.base_min = app.root.minsize()
-        self.pending = self.hovered = None
-        self.bars = {}
-        self.groups = []
-        self.lanes = []
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
-        style = dict(background="#ffffff", highlightthickness=0, width=1, height=1)
-        self.ruler = tk.Canvas(self, **style)
-        self.canvas = tk.Canvas(self, **style)
-        self.ruler.grid(row=0, column=0, sticky="ew")
-        self.canvas.grid(row=1, column=0, sticky="nsew")
-        self.scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.columnconfigure(1, minsize=self.scroll.winfo_reqwidth())
-        self.canvas.configure(yscrollcommand=self.scroll.set, yscrollincrement=self.row_height)
-        self.master.bind("<Configure>", self.fit_height)
-        self.canvas.bind("<Configure>", self.resize)
-        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.canvas.bind(sequence, self.wheel)
-        self.canvas.tag_bind("clip", "<Button-1>", self.click)
-        self.canvas.tag_bind("clip", "<Enter>", self.enter)
-        self.canvas.tag_bind("clip", "<Leave>", self.leave)
-        self.canvas.bind("<Destroy>", self.cancel_redraw)
+def configure(app):
+    app.setStyle("Fusion")
+    if os.name == "nt" and app.platformName() == "offscreen" and "Segoe UI" not in QFontDatabase.families():
+        for face in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf", "consola.ttf"):
+            QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"], "Fonts", face)))
+    font = QFont("Segoe UI")
+    font.setPointSizeF(9.5)
+    app.setFont(font)
+    palette = app.palette()
+    for role, color in ((QPalette.Window, PANEL), (QPalette.Base, BG), (QPalette.Button, RAISED),
+                        (QPalette.WindowText, TEXT), (QPalette.Text, TEXT), (QPalette.ButtonText, TEXT),
+                        (QPalette.Highlight, NAVY), (QPalette.HighlightedText, "#ffffff"),
+                        (QPalette.PlaceholderText, MUTED), (QPalette.Light, BORDER), (QPalette.Mid, GRAY)):
+        palette.setColor(role, QColor(color))
+    app.setPalette(palette)
+    app.setStyleSheet(QSS)
+    logo = QIcon()
+    for size in (16, 24, 32, 48, 64, 256):
+        logo.addPixmap(make_logo(size))
+    app.setWindowIcon(logo)
 
-    def resize(self, event):
-        if self.pending is None:
-            self.pending = self.after_idle(self.draw)
 
-    def cancel_redraw(self, event=None):
-        if self.pending is not None:
-            self.after_cancel(self.pending)
-            self.pending = None
+def feedback(info, result):
+    start, score = result.get("start"), result.get("confidence")
+    if start is not None:
+        if result.get("manual"):
+            return "placed manually", "manual", BLUE
+        if result.get("reference"):
+            return "synced", "reference", NAVY
+        if score is None:
+            return "synced", "", BLUE
+        weak = score < 2 * synco_core._CONFIDENCE_FLOOR
+        number = f"{score:.1f}".removesuffix(".0")
+        return "synced", f"{'weak' if weak else 'good'} {number}", AMBER if weak else BLUE
+    if "error" in result or "error" in info:
+        return "unreadable: " + last_error(result.get("error") or info.get("error") or "Unknown error"), "", RED
+    if info.get("has_audio") is False:
+        return "no audio track", "", RED
+    if result.get("ambiguous"):
+        return "matches more than one place", "", RED
+    return ("no match found", "", RED) if result else ("not synced", "", MUTED)
 
-    def fit_height(self, event=None):
-        if self.lanes:
-            height = self.row_height
-            table = self.table.winfo_reqheight()
-            ruler = self.ruler.winfo_reqheight()
-            available = self.master.winfo_height() - ruler - table
-            rows = max(1, min(6, len(self.lanes), available // height))
-            self.canvas.configure(height=rows * height)
-            if self.master.winfo_ismapped():
-                root = self.app.root
-                rowheight = int(ttk.Style(self).lookup("Treeview", "rowheight"))
-                chrome = root.winfo_height() - self.master.winfo_height()
-                minimum = max(self.base_min[1], chrome + ruler + height + table - rowheight)
-                if root.minsize()[1] != minimum:
-                    root.minsize(self.base_min[0], minimum)
 
-    def wheel(self, event):
-        if self.scroll.winfo_ismapped():
-            if event.num in (4, 5):
-                units = -1 if event.num == 4 else 1
-            else:
-                units = -int(event.delta / 120) or (event.delta < 0) - (event.delta > 0)
-            self.canvas.yview_scroll(units, "units")
-            return "break"
+@dataclass
+class ClipRow:
+    key: str
+    values: tuple
+    sort: tuple
+    color: str
+    info: dict
+    result: dict
 
-    def lane_label(self, label):
-        limit = self.gutter - self.px(8)
-        if self.font.measure(label) <= limit:
-            return label
 
-        def shorten(count):
-            return label[:(count + 1) // 2] + "…" + label[len(label) - count // 2:]
+class ClipModel(QAbstractTableModel):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.positions = {}
 
-        low, high = 0, len(label)
-        while high - low > 1:
-            mid = (low + high) // 2
-            if self.font.measure(shorten(mid)) <= limit:
-                low = mid
-            else:
-                high = mid
-        return shorten(low)
+    def refresh(self, clips, results, fps=25):
+        indexed = {key_for(r["path"]): r for r in results or ()}
+        groups = {i["group"] for i in clips.values()}
+        try:
+            common = os.path.commonpath(groups)
+            labels = {g: os.path.relpath(g, common) for g in groups}
+        except ValueError:
+            labels = {}
+        rows = []
+        for key, info in clips.items():
+            r = indexed.get(key, {})
+            status, confidence, color = feedback(info, r)
+            frames = round(r.get("nudge", 0) * fps)
+            if status == "synced" and frames:
+                status += f" (nudged {frames:+d}f)"
+            drift = r.get("drift_ppm")
+            start, group = r.get("start"), r.get("component")
+            folder = labels.get(info["group"], ".")
+            if folder == ".":
+                folder = Path(info["group"]).name or info["group"]
+            kind = "Video" if info.get("has_video") else "Audio" if info.get("has_audio") else ""
+            name, duration = Path(info["path"]).name, info.get("duration")
+            values = (name, folder, kind, timecode(duration) if duration is not None else "",
+                      timecode(start, True) if start is not None else "", confidence,
+                      str(group + 1) if group is not None else "", status,
+                      f"{drift:+.0f} ppm" if drift is not None and abs(drift) >= 5 else "-")
+            sort = (name.casefold(), folder.casefold(), kind, duration, start, r.get("confidence"), group, status, drift)
+            rows.append(ClipRow(key, values, sort, color, info, r))
+        self.beginResetModel()
+        self.rows = rows
+        self.positions = {row.key: i for i, row in enumerate(rows)}
+        self.endResetModel()
 
-    def folder_label(self, key):
-        info = self.app.clips[key]
-        label = self.app.tree.set(key, "Folder")
-        if info["group"] in self.mixed_groups:
-            label += " (video)" if info.get("has_video") else " (audio)"
-        return label
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
 
-    def refresh(self):
-        self.cancel_redraw()
-        self.leave()
-        self.bars.clear()
-        self.groups.clear()
-        self.lanes.clear()
-        self.canvas.delete("all")
-        results = self.app.results or ()
-        if not any(r["start"] is not None for r in results):
-            self.pack_forget()
-            self.app.root.minsize(*self.base_min)
-            return
-        lanes, components = {}, {}
-        self.unsynced, self.chips = [], []
-        for result in results:
-            key = os.path.normcase(os.path.abspath(result["path"]))
-            info = self.app.clips[key]
-            lane = (result["group"], bool(info.get("has_video")))
-            duration = info.get("duration") or 0
-            start = result["start"]
-            if start is None:
-                if duration > 0 and not (result.get("error") or info.get("error")):
-                    self.unsynced.append((key, duration))
-                else:
-                    self.chips.append(key)
-                continue
-            end = start + duration
-            component = result.get("component")
-            if component is not None:
-                first, last, _ = components.get(component, (start, end, False))
-                components[component] = min(first, start), max(last, end), result.get("clock", False)
-            color = "#2f6fde"
-            if result.get("reference"):
-                color = "#1b3f8f"
-            elif self.app.tree.tag_has("weak", key):
-                color = "#d9a300"
-            lanes.setdefault(lane, []).append((key, start, end, color))
-        self.origin = min(start for clips in lanes.values() for _, start, _, _ in clips)
-        self.duration = max(end for clips in lanes.values() for _, _, end, _ in clips) - self.origin
-        self.mixed_groups = {group for group, video in lanes if video and (group, False) in lanes}
-        for _, clips in sorted(lanes.items(), key=lambda item: item[0][1]):
-            self.groups.append((self.folder_label(clips[0][0]), sorted(clips, key=lambda bar: bar[1])))
-        self.components = sorted((start, end, n, clock) for n, (start, end, clock) in components.items())
-        height = self.row_height
-        self.ruler.configure(height=height * (1 + (len(components) > 1)))
-        self.pack(side="bottom", fill="x", before=self.table)
-        self.draw()
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(COLUMNS)
 
-    def positioned_rows(self, x):
-        for label, clips in self.groups:
-            tracks = []
-            for key, start, end, color in clips:
-                left = round(x(start))
-                right = max(left + 2, round(x(end)))
-                for track in tracks:
-                    last_end, _, last_left, last_right, _ = track[-1]
-                    if last_end < start + 1 and last_left < left and last_right < right:
-                        break
-                else:
-                    track = []
-                    tracks.append(track)
-                track.append((end, key, left, right, color))
-            for i, track in enumerate(tracks):
-                yield label if i == 0 else "", [bar[1:] for bar in track]
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return COLUMNS[section]
 
-    def unsynced_rows(self, span, scale):
-        chip = self.px(10)
-        bars = []
-        cursor = 0
-        for offset in range(0, len(self.unsynced), span):
-            if bars:
-                yield bars
-            clips = self.unsynced[offset:offset + span]
-            space = span - len(self.chips) * chip
-            if space < len(clips):
-                space = span
-            own_scale = min(scale, space / sum(duration for _, duration in clips))
-            bars, cursor, elapsed = [], 0, 0
-            for i, (key, duration) in enumerate(clips, 1):
-                elapsed += duration
-                right = max(cursor + 1, min(elapsed * own_scale, space - (len(clips) - i)))
-                bars.append((key, self.gutter + cursor, self.gutter + right, "#b8b8b8"))
-                cursor = right
-        for key in self.chips:
-            if cursor + chip > span:
-                yield bars
-                bars, cursor = [], 0
-            bars.append((key, self.gutter + cursor, self.gutter + cursor + chip, "#b00020"))
-            cursor += chip
-        if bars:
-            yield bars
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row, col = self.rows[index.row()], index.column()
+        if role == Qt.DisplayRole:
+            return row.values[col]
+        if role == Qt.ToolTipRole:
+            return row.info["path"] if col == 0 else row.values[col]
+        if role == Qt.ForegroundRole:
+            return QColor(row.color if row.color in (RED, AMBER) else TEXT if col in (0, 7) else "#bcc0ca")
+        if role == Qt.DecorationRole:
+            if col == 7:
+                return icon("dot", BLUE if row.color == NAVY else row.color)
+            if col == 0:
+                return icon({"Video": "video", "Audio": "audio"}.get(row.values[2], "files"))
 
-    def draw(self):
-        self.pending = None
-        if not self.groups:
-            return
-        c = self.canvas
-        width, pad = c.winfo_width(), self.px(4)
-        span = width - self.gutter - pad
-        if span < self.px(10):
-            return
-        scale = span / max(self.duration, 0.001)
 
-        def x(seconds):
-            return self.gutter + (seconds - self.origin) * scale
+class ClipProxy(QSortFilterProxyModel):
+    query = ""
 
-        self.lanes = list(self.positioned_rows(x))
-        self.lanes.extend(("Not synced" if i == 0 else "", bars)
-                          for i, bars in enumerate(self.unsynced_rows(span, scale)))
-        height = self.row_height
-        c.configure(scrollregion=(0, 0, 0, height * len(self.lanes)))
-        self.fit_height()
-        if c.winfo_height() < len(self.lanes) * height:
-            self.scroll.place(in_=c, relx=1, relheight=1)
+    def set_query(self, text):
+        self.beginFilterChange()
+        self.query = text.casefold().strip()
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+
+    def filterAcceptsRow(self, row, parent):
+        values = self.sourceModel().rows[row].values
+        return not self.query or any(self.query in v.casefold() for v in values[:2])
+
+    def lessThan(self, left, right):
+        rows, col = self.sourceModel().rows, left.column()
+        a, b = rows[left.row()].sort[col], rows[right.row()].sort[col]
+        if a is None or b is None:
+            return b is None and a is not None
+        return a < b
+
+
+class RateBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(MUTED), 1.5))
+        x, y = self.width() - 12, self.height() / 2
+        p.drawPolyline(QPolygonF([QPointF(x - 3, y - 1), QPointF(x, y + 2), QPointF(x + 3, y - 1)]))
+        p.end()
+
+
+@dataclass
+class Bar:
+    row: ClipRow
+    lane: int
+    left: float
+    width: float
+    color: str
+
+
+class TrackName(QLineEdit):
+    chosen = Signal()
+    committed = Signal(str)
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.setReadOnly(True)
+        self.setMinimumWidth(1)
+        self.setToolTip(name)
+        self.editingFinished.connect(self.finish)
+
+    def edit(self):
+        self.original = self.text()
+        self.setReadOnly(False)
+        self.setFocus()
+        self.selectAll()
+
+    def finish(self):
+        if not self.isReadOnly():
+            self.setReadOnly(True)
+            self.committed.emit(self.text().strip())
+            self.deselect()
+
+    def event(self, event):
+        if event.type() == QEvent.ShortcutOverride:
+            if not self.isReadOnly():
+                event.accept()
+                return True
+            if event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End, Qt.Key_Space):
+                event.ignore()
+                return False
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        self.chosen.emit()
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.edit()
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_F2:
+            self.edit()
+        elif event.key() == Qt.Key_Escape and not self.isReadOnly():
+            self.setText(self.original)
+            self.setReadOnly(True)
+            self.deselect()
         else:
-            self.scroll.place_forget()
-        self.leave()
-        self.bars.clear()
-        c.delete("all")
-        ruler = self.ruler
-        ruler.delete("all")
-        step = ruler_step(self.px(80) / scale)
-        for t in range(ceil(self.origin / step) * step, floor(self.origin + self.duration) + 1, step):
-            clock = timecode(abs(t))
-            label = ("-" if t < 0 else "") + (clock if abs(t) >= 3600 else clock[2:])
-            ruler.create_line(x(t), height - pad, x(t), height, fill="#727984")
-            if x(t) + self.font.measure(label) + pad <= width:
-                ruler.create_text(x(t), 0, text=label, anchor="nw", font=self.font)
+            super().keyPressEvent(event)
+
+
+class TrackHeader(QFrame):
+    def __init__(self, track, timeline):
+        super().__init__(timeline.header_area)
+        self.setObjectName("track")
+        self.track = track
+        tid = track["id"]
+        self.choose = lambda: timeline.trackPicked.emit(tid)
+        layout = QGridLayout(self)
+        layout.setContentsMargins(8, 5, 5, 5)
+        layout.setSpacing(3)
+        glyph = QLabel()
+        glyph.setPixmap(timeline.glyphs[track["kind"]])
+        layout.addWidget(glyph, 0, 0)
+        self.name = TrackName(timeline.names.get(tid, track["name"]))
+        self.name.chosen.connect(self.choose)
+        self.name.committed.connect(lambda name: timeline.renamed.emit(tid, name))
+        layout.addWidget(self.name, 0, 1)
+        layout.setColumnStretch(1, 1)
+        for i, (label, state) in enumerate((("Mute", timeline.muted), ("Solo", timeline.solo))):
+            toggle = QPushButton(label[0])
+            toggle.setObjectName(label.lower())
+            toggle.setToolTip(label)
+            toggle.setAccessibleName(f"{label} {track['name']}")
+            toggle.setFixedWidth(22)
+            toggle.setCheckable(True)
+            toggle.setChecked(tid in state)
+            toggle.toggled.connect(lambda checked, s=state: self.toggle(timeline, s, checked))
+            layout.addWidget(toggle, 0, i + 2)
+        self.meter = None
+        if track["kind"] == "audio":
+            self.meter = QProgressBar()
+            self.meter.setTextVisible(False)
+            self.meter.setRange(0, 100)
+            self.meter.setValue(0)
+            self.meter.setFixedHeight(3)
+            layout.addWidget(self.meter, 1, 1, 1, 3)
+        self.show()
+
+    def toggle(self, timeline, state, checked):
+        (state.add if checked else state.discard)(self.track["id"])
+        timeline.stateChanged.emit(self.track["kind"])
+
+    def mousePressEvent(self, event):
+        self.choose()
+        self.name.setFocus()
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.name.edit()
+
+
+class Timeline(QAbstractScrollArea):
+    moveRequested = Signal(str, float)
+    zoomChanged = Signal(int)
+    picked = Signal(str)
+    menuRequested = Signal(str, object)
+    trackPicked = Signal(str)
+    renamed = Signal(str, str)
+    stateChanged = Signal(str)
+    seekRequested = Signal(float)
+    scrubStarted = Signal()
+    scrubFinished = Signal()
+    gutter, ruler, lane_height = 182, 48, 44
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QFrame.NoFrame)
+        self.viewport().setMouseTracking(True)
+        self.lanes, self.bars, self.components = [], {}, []
+        self.waves, self.tiles, self.selected = {}, {}, set()
+        self.origin, self.duration, self.zoom = 0, 1, 0
+        self.pps = 1
+        self.positioned, self.unplaced = [], []
+        self.cut = []
+        self.lane_titles = []
+        self.headers, self.names, self.muted, self.solo = {}, {}, set(), set()
+        self.track_bars = []
+        self.playhead, self.scrubbing = 0, False
+        self.clicked_bar = None
+        self.drag = self.drop_mark = None
+        self.header_area = QWidget(self.viewport())
+        self.glyphs = {n: icon(n).pixmap(16, 16) for n in ("video", "audio", "missing")}
+
+    def refresh(self, rows, tracks, fps):
+        self.drag = self.drop_mark = None
+        self.fps = fps
+        tracks = list(tracks)
+        ready = {(t["group"], t["kind"]) for t in tracks}
+        parts = {}
+        by_key = {row.key: row for row in rows}
+        for header in self.headers.values():
+            header.hide()
+            header.deleteLater()
+        self.headers.clear()
+        self.positioned, self.unplaced, self.lane_titles = [], [], []
+        for row in rows:
+            r = row.result
+            start = r.get("start")
+            if start is None:
+                if r:
+                    self.unplaced.append(row)
+                    group = row.info["group"]
+                    video = row.info.get("has_video")
+                    kind = "video" if video else "audio"
+                    if (group, kind) not in ready and self.placeable(row):
+                        channel, code = (0, "V") if video else (1, "A")
+                        tracks.append(dict(id=f"{group}|{code}|0|{channel}", group=group, kind=kind,
+                                           name=Path(group).name or group, clips=[]))
+                        ready.add((group, kind))
+                continue
+            end = start + (row.info.get("duration") or 0)
+            n = r.get("component")
+            if n is not None:
+                lo, hi, clock = parts.get(n, (start, end, False))
+                parts[n] = min(lo, start), max(hi, end), clock or bool(r.get("clock"))
+        for lane, track in enumerate(tracks):
+            self.headers[track["id"]] = TrackHeader(track, self)
+            self.lane_titles.append((self.names.get(track["id"], track["name"]), track["kind"]))
+            for clip in track["clips"]:
+                row = by_key[key_for(clip["result"]["path"])]
+                self.positioned.append((row, lane, clip["start"] / fps, clip["end"] / fps))
+        self.components = sorted((lo, hi, n, clock) for n, (lo, hi, clock) in parts.items())
+        self.origin = 0
+        self.duration = max((end for _, _, _, end in self.positioned),
+                            default=max((r.info.get("duration", 0) for r in self.unplaced), default=1)) or 1
+        self.fit()
+
+    def fit(self):
+        self.zoom = 0
+        self.horizontalScrollBar().setValue(0)
+        self.zoomChanged.emit(0)
+        self.layout_bars()
+
+    def set_zoom(self, level, anchor=None):
+        level = max(0, min(96, level))
+        if self.zoom == level:
+            return
+        offset = max(0, (anchor if anchor is not None else (self.viewport().width() + self.gutter) / 2) - self.gutter)
+        scroll = self.horizontalScrollBar()
+        time = (scroll.value() + offset) / self.pps
+        self.zoom = level
+        self.layout_bars()
+        scroll.setValue(round(time * self.pps - offset))
+        self.zoomChanged.emit(level)
+
+    def layout_bars(self):
+        self.waves.clear()
+        self.tiles.clear()
+        span = max(1, self.viewport().width() - self.gutter - 8)
+        stretch = 2 ** (self.zoom / 12)
+        self.pps = span * stretch / max(.001, self.duration)
+        self.lanes = list(self.lane_titles)
+        self.track_bars = [Bar(row, lane, start * self.pps, max(2, (end - start) * self.pps - 1), row.color)
+                           for row, lane, start, end in self.positioned]
+        self.bars = {}
+        for bar in self.track_bars:
+            self.bars.setdefault(bar.row.key, bar)
+        normal, chips = [], []
+        for row in self.unplaced:
+            (normal if row.info.get("duration") and not row.result.get("error")
+             and not row.info.get("error") else chips).append(row)
+        length = sum(row.info["duration"] for row in normal)
+        scale = min(self.pps, max(1, span - 24 * len(chips) - 4 * len(normal)) / max(1, length))
+        cursor = 0
+        for row in normal + chips:
+            chip = not row.info.get("duration") or row.values[7].startswith("unreadable:")
+            width = min(span, 20 if chip else max(4, row.info["duration"] * scale))
+            if cursor + width > span + .01:
+                cursor = 0
+            if cursor == 0:
+                self.lanes.append(("Not synced" if len(self.lanes) == len(self.lane_titles) else "", "missing"))
+            self.bars[row.key] = Bar(row, len(self.lanes) - 1, cursor, width, RED if chip else GRAY)
+            self.track_bars.append(self.bars[row.key])
+            cursor += width + 4
+        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+        horizontal.setPageStep(span)
+        horizontal.setRange(0, ceil(span * (stretch - 1)))
+        height = max(1, self.viewport().height() - self.ruler)
+        vertical.setPageStep(height)
+        vertical.setSingleStep(self.lane_height)
+        vertical.setRange(0, max(0, len(self.lanes) * self.lane_height - height))
+        self.layout_headers()
+        self.viewport().update()
+
+    def layout_headers(self):
+        top = self.verticalScrollBar().value()
+        height = max(0, min(self.viewport().height() - self.ruler, len(self.headers) * self.lane_height - top))
+        self.header_area.setGeometry(0, self.ruler, self.gutter - 1, height)
+        for i, header in enumerate(self.headers.values()):
+            header.setGeometry(0, i * self.lane_height - top, self.gutter - 1, self.lane_height - 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.layout_bars()
+
+    def scrollContentsBy(self, dx, dy):
+        if dy:
+            self.layout_headers()
+        self.viewport().update()
+
+    def bar_rect(self, bar):
+        return QRectF(self.gutter + bar.left - self.horizontalScrollBar().value(),
+                      self.ruler + bar.lane * self.lane_height + 4 - self.verticalScrollBar().value(),
+                      bar.width, self.lane_height - 8)
+
+    def bar_at(self, pos):
+        if pos.x() >= self.gutter and pos.y() >= self.ruler:
+            return next((b for b in self.track_bars if self.bar_rect(b).contains(pos)), None)
+
+    def placeable(self, row):
+        return row.info.get("duration") and (row.info.get("has_video") or row.info.get("has_audio"))
+
+    def drop_position(self, pos):
+        bar, _, grab = self.drag
+        if pos.x() < self.gutter or pos.y() < self.ruler:
+            return
+        x = (pos.x() - self.gutter + self.horizontalScrollBar().value()) / self.pps
+        if bar.row.result.get("start") is None:
+            lane = int((pos.y() - self.ruler + self.verticalScrollBar().value()) // self.lane_height)
+            headers = list(self.headers.values())
+            if lane >= len(headers):
+                return
+            track = headers[lane].track
+            kind = "video" if bar.row.info.get("has_video") else "audio"
+            if track["group"] != bar.row.info["group"] or track["kind"] != kind:
+                return
+        return max(0, round((x - grab) * self.fps) / self.fps)
+
+    def select(self, keys):
+        self.selected = set(keys)
+        if not self.drag and len(keys) == 1 and (bar := self.clicked_bar or self.bars.get(next(iter(keys)))):
+            rect = self.bar_rect(bar)
+            for scroll, lo, hi, start, end in (
+                (self.verticalScrollBar(), self.ruler, self.viewport().height(), rect.top(), rect.bottom()),
+                (self.horizontalScrollBar(), self.gutter, self.viewport().width(), rect.left(), rect.right()),
+            ):
+                delta = start - lo if start < lo else max(0, min(start - lo, end - hi))
+                scroll.setValue(scroll.value() + round(delta))
+        self.viewport().update()
+
+    def mousePressEvent(self, event):
+        pos = event.position()
+        if self.headers and pos.x() >= self.gutter and pos.y() < self.ruler and event.button() == Qt.LeftButton:
+            self.scrubbing = True
+            self.scrubStarted.emit()
+            self.scrub(pos)
+            return
+        bar = self.bar_at(event.position())
+        if bar and event.button() == Qt.LeftButton:
+            if self.placeable(bar.row) and (bar.row.result.get("start") is None or event.modifiers() & Qt.AltModifier):
+                pixels = pos.x() - self.bar_rect(bar).left()
+                grab = pixels / self.pps if bar.row.result.get("start") is not None else (
+                    pixels / bar.width * bar.row.info["duration"])
+                self.drag = bar, pos, grab
+            self.clicked_bar = bar
+            self.picked.emit(bar.row.key)
+            self.clicked_bar = None
+        else:
+            super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.mousePressEvent(event)
+
+    def scrub(self, pos):
+        self.seekRequested.emit((pos.x() - self.gutter + self.horizontalScrollBar().value()) / self.pps)
+
+    def mouseMoveEvent(self, event):
+        if self.scrubbing:
+            self.scrub(event.position())
+        elif self.drag:
+            pos = event.position()
+            scroll = self.verticalScrollBar()
+            if pos.y() < self.ruler + 8 or pos.y() > self.viewport().height() - 8:
+                scroll.setValue(scroll.value() + (-1 if pos.y() < self.ruler + 8 else 1) * self.lane_height)
+            self.drop_mark = self.drop_position(pos)
+            self.viewport().update()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.drag and event.button() == Qt.LeftButton:
+            bar, press, _ = self.drag
+            pos = event.position()
+            start = self.drop_position(pos)
+            self.drag = self.drop_mark = None
+            self.viewport().update()
+            if start is not None and (pos - press).manhattanLength() >= QApplication.startDragDistance():
+                self.moveRequested.emit(bar.row.key, start)
+        elif self.scrubbing:
+            self.scrubbing = False
+            self.scrub(event.position())
+            self.scrubFinished.emit()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event):
+        if bar := self.bar_at(event.pos()):
+            self.menuRequested.emit(bar.row.key, event.globalPos())
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.ToolTip:
+            if bar := self.bar_at(event.pos()):
+                name, folder, _, duration, start, confidence, _, status, _ = bar.row.values
+                QToolTip.showText(event.globalPos(), f"{name}\n{folder}\nStart   {start or '—'}\n"
+                                  f"Duration   {duration or '—'}\n{status}   {confidence}", self.viewport())
+            else:
+                QToolTip.hideText()
+            return True
+        return super().viewportEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if event.modifiers() & Qt.ControlModifier:
+            self.set_zoom(self.zoom + round(delta / 20), event.position().x())
+        else:
+            scroll = self.horizontalScrollBar()
+            if not scroll.maximum() and not event.modifiers() & Qt.ShiftModifier:
+                scroll = self.verticalScrollBar()
+            pixels = event.pixelDelta()
+            scroll.setValue(scroll.value() - (pixels.x() or pixels.y() or round(delta * .6)))
+        event.accept()
+
+    def clip_tile(self, bar, tile, ratio):
+        key = (bar.row.key, tile, ratio)
+        handle = self.tiles.get(key)
+        if handle is not None and (cached := QPixmapCache.find(handle)) is not None:
+            return cached
+        offset = tile * 512
+        width = min(512, ceil(bar.width) - offset)
+        height = self.lane_height - 8
+        pix = QPixmap(ceil(width * ratio), ceil(height * ratio))
+        pix.setDevicePixelRatio(ratio)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(bar.color))
+        left, right = max(-8, -offset), min(width + 8, bar.width - offset)
+        p.drawRoundedRect(QRectF(left, 0, right - left, height), 4, 4)
+        samples = bar.row.result.get("envelope")
+        if samples is not None and len(samples) and bar.width > 4:
+            paths = self.waves.setdefault(bar.row.key, {})
+            if tile not in paths:
+                scale = (bar.width - 4) / max(1, (bar.row.info.get("duration") or len(samples) / 20) * 20)
+                stride = max(1, ceil(1.5 / scale))
+                block = min((len(samples) - 1) // stride, floor((offset - 2) / scale / stride) - 1)
+                first = max(0, block) * stride
+                last = min(len(samples), (ceil((offset + width) / scale / stride) + 1) * stride)
+                fragment = samples[first:last]
+                peaks = np.maximum.reduceat(fragment, np.arange(0, len(fragment), stride))
+                points = [(2 + min(len(samples), first + (i + .5) * stride) * scale - offset,
+                           float(v) * height * .38) for i, v in enumerate(peaks)]
+                path = QPainterPath()
+                path.moveTo(2 + first * scale - offset, height / 2)
+                for x, v in points:
+                    path.lineTo(x, height / 2 - v)
+                path.lineTo(2 + last * scale - offset, height / 2)
+                for x, v in reversed(points):
+                    path.lineTo(x, height / 2 + v)
+                path.closeSubpath()
+                paths[tile] = path
+            p.fillPath(paths[tile], QColor(255, 255, 255, 90))
+        name = bar.row.values[0]
+        name_width = p.fontMetrics().horizontalAdvance(name)
+        if offset < name_width + 12 and name_width + 12 <= bar.width:
+            p.setPen(QColor("#13233e" if bar.color in (BLUE, AMBER) else "#ffffff"))
+            p.drawText(QRectF(6 - offset, 1, name_width + 4, height), Qt.AlignLeft | Qt.AlignTop, name)
+        elif bar.color == RED:
+            p.setPen(QColor(BG))
+            p.drawText(QRectF(0, 0, width, height), Qt.AlignCenter, "!")
+        p.end()
+        self.tiles[key] = QPixmapCache.insert(pix)
+        return pix
+
+    def paintEvent(self, event):
+        p = QPainter(self.viewport())
+        w, h = self.viewport().width(), self.viewport().height()
+        p.fillRect(event.rect(), QColor(BG))
+        text_left = Qt.AlignLeft | Qt.AlignVCenter
+        sx, sy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
+        first_y = self.ruler - sy
+        p.fillRect(0, 0, w, self.ruler, QColor("#222327"))
+        p.fillRect(0, self.ruler, self.gutter, h, QColor(PANEL))
+        p.setPen(QColor(MUTED))
+        p.drawText(12, 0, self.gutter - 16, self.ruler, text_left, "Tracks")
+        fm = p.fontMetrics()
+        p.save()
+        p.setClipRect(0, self.ruler, w, h)
+        for i in range(sy // self.lane_height, min(len(self.lanes), ceil((h - first_y) / self.lane_height))):
+            label, glyph = self.lanes[i]
+            y = first_y + self.lane_height * i
+            if i % 2 == 0:
+                p.fillRect(self.gutter, y, w, self.lane_height, QColor("#232428"))
+            p.setPen(QColor(BORDER))
+            p.drawLine(0, y + self.lane_height - 1, w, y + self.lane_height - 1)
+            if label and glyph == "missing":
+                p.drawPixmap(12, y + (self.lane_height - 16) // 2, self.glyphs[glyph])
+                p.setPen(QColor(TEXT))
+                p.drawText(36, y, self.gutter - 44, self.lane_height, text_left,
+                           fm.elidedText(label, Qt.ElideMiddle, self.gutter - 44))
+        p.restore()
+        p.setClipRect(self.gutter, 0, max(0, w - self.gutter), h)
+        left = self.origin + sx / self.pps
+        interval = 88 / self.pps
+        decade = 10 ** floor(np.log10(max(.001, interval)))
+        step = next(n * decade for n in (1, 2, 5, 10) if n * decade >= interval or n == 10)
+        for tick in range(ceil(left / step), ceil((left + (w - self.gutter) / self.pps) / step) + 1):
+            t = tick * step
+            x = round(self.gutter + (t - left) * self.pps)
+            p.setPen(QColor("#323338"))
+            p.drawLine(x, 22, x, h)
+            p.setPen(QColor(MUTED))
+            p.drawText(x + 4, 2, 110, 20, text_left, timecode(t, step < 1))
         if len(self.components) > 1:
-            previous = None
-            label_end = 0
-            for start, end, number, clock in self.components:
-                label = f"group {number + 1}" + (" (clock)" if clock else "")
-                label_width = self.font.measure(label)
-                left = min(x(start), width - label_width - pad)
-                if left >= label_end:
-                    ruler.create_text(left, height, text=label, anchor="nw", font=self.font)
-                    label_end = left + label_width + pad
+            last_x, previous = -1, None
+            for start, end, n, clock in self.components:
+                x = max(self.gutter, round(self.gutter + (start - left) * self.pps))
+                label = f"group {n + 1}" + (" (clock)" if clock else "")
+                if x >= last_x and end >= left:
+                    p.setPen(QColor("#b4c6e7"))
+                    p.drawText(x + 4, 23, 150, 20, text_left, label)
+                    last_x = x + fm.horizontalAdvance(label) + 12
                 if previous is not None:
-                    middle = x((previous + start) / 2)
-                    c.create_line(middle, 0, middle, height * len(self.lanes),
-                                  dash=(3, 3), fill="#727984", tags="separator")
+                    middle = round(self.gutter + ((previous + start) / 2 - left) * self.pps)
+                    p.setPen(QPen(QColor("#858997"), 1, Qt.DashLine))
+                    p.drawLine(middle, 24, middle, h)
                 previous = end
-        for row, (label, clips) in enumerate(self.lanes):
-            top = row * height
-            if label:
-                c.create_text(pad, top + height / 2, text=self.lane_label(label), anchor="w",
-                              font=self.font, tags="lane")
-            for key, left, right, color in clips:
-                self.bars[key] = c.create_rectangle(
-                    left, top + 1, right, top + height - 2, fill=color,
-                    outline="", width=0, tags=("clip", key, "bar"))
-                name = self.app.tree.set(key, "Name")
-                if self.font.measure(name) + 2 * pad <= right - left:
-                    c.create_text(left + pad, top + height / 2, text=name, fill="white",
-                                  anchor="w", font=self.font, tags=("clip", key))
-        self.select(self.app.tree.selection())
-
-    def select(self, selection):
-        self.canvas.itemconfigure("bar", outline="", width=0)
-        for key in selection:
-            if key in self.bars:
-                self.canvas.itemconfigure(self.bars[key], outline="#ff7a00", width=2)
-                if len(selection) == 1:
-                    top = self.canvas.coords(self.bars[key])[1] - 1
-                    first = self.canvas.canvasy(0)
-                    visible = self.canvas.winfo_height()
-                    target = min(top, max(first, top + self.row_height - visible))
-                    if first != target:
-                        self.canvas.yview_moveto(target / (self.row_height * len(self.lanes)))
-
-    def click(self, event):
-        key = self.canvas.gettags("current")[1]
-        tree = self.app.tree
-        tree.selection_set(key)
-        tree.see(key)
-        tree.focus(key)
-        tree.focus_set()
-
-    def enter(self, event):
-        self.hovered = key = self.canvas.gettags("current")[1]
-        tree = self.app.tree
-        start = tree.set(key, "Start") or "Not synced"
-        self.app.detail.set(f"{tree.set(key, 'Name')}  |  {self.folder_label(key)}  |  "
-                            f"{start}  |  {tree.set(key, 'Status')}")
-
-    def leave(self, event=None):
-        if self.hovered is not None:
-            self.hovered = None
-            self.app.show_selected_path()
+        if self.cut:
+            colors = ("#5cb4c7", "#cf8968", "#b492ce", "#9cb86a", "#dbad53")
+            groups = {}
+            for clip in self.cut:
+                group = clip["result"]["group"]
+                color = colors[groups.setdefault(group, len(groups)) % len(colors)]
+                x = self.gutter + clip["start"] / self.fps * self.pps - sx
+                width = (clip["end"] - clip["start"]) / self.fps * self.pps
+                p.fillRect(QRectF(x, self.ruler - 7, max(1, width - 1), 6), QColor(color))
+        p.setClipRect(self.gutter, self.ruler, max(0, w - self.gutter), max(0, h - self.ruler))
+        p.setRenderHint(QPainter.Antialiasing)
+        visible = QRectF(self.gutter, self.ruler, w - self.gutter, h - self.ruler)
+        for bar in self.track_bars:
+            rect = self.bar_rect(bar)
+            if not rect.intersects(visible):
+                continue
+            first = max(0, floor((self.gutter - rect.left()) / 512))
+            stop = ceil(min(rect.width(), w - rect.left()) / 512)
+            for tile in range(first, stop):
+                pix = self.clip_tile(bar, tile, self.devicePixelRatioF())
+                p.drawPixmap(QPointF(rect.left() + 512 * tile, rect.top()), pix)
+            if bar.row.key in self.selected:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor("#ff7a00"), 2))
+                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 4, 4)
+        p.setClipping(False)
+        if self.drop_mark is not None:
+            x = self.gutter + round(self.drop_mark * self.pps) - sx
+            p.setPen(QPen(QColor(AMBER), 2))
+            p.drawLine(x, self.ruler, x, h)
+        p.setPen(QColor(BORDER))
+        p.drawLine(self.gutter - 1, 0, self.gutter - 1, h)
+        p.drawLine(0, self.ruler - 1, w, self.ruler - 1)
+        x = self.gutter + round(self.playhead * self.pps) - sx
+        if self.headers and x >= self.gutter:
+            p.setPen(QPen(QColor(BLUE), 2))
+            p.drawLine(x, 0, x, h)
+            p.setBrush(QColor(BLUE))
+            p.drawPolygon(QPolygonF([QPointF(x-4, 0), QPointF(x+4, 0), QPointF(x, 7)]))
+        p.end()
 
 
-class SyncoApp:
-    def __init__(self, root):
-        self.root = root
-        self.clips = {}
-        self.results = None
-        self.events = queue.Queue()
-        self.dropped = []
-        self.busy = False
+def button(text, callback, glyph=None, primary=False):
+    widget = QPushButton(text)
+    if glyph:
+        widget.setIcon(icon(glyph, "#13233e" if primary else "#c3c6cf"))
+    if primary:
+        widget.setObjectName("primary")
+    widget.clicked.connect(callback)
+    return widget
+
+
+def section(title, glyph):
+    frame = QFrame()
+    frame.setObjectName("section")
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(12, 6, 12, 6)
+    layout.setSpacing(8)
+    mark = QLabel()
+    mark.setPixmap(icon(glyph, BLUE).pixmap(18, 18))
+    layout.addWidget(mark)
+    name = QLabel(title)
+    name.setObjectName("heading")
+    layout.addWidget(name)
+    layout.addStretch()
+    return frame, layout
+
+
+class WorkerSignals(QObject):
+    release = Signal(str, str, str)
+    progress = Signal(int, int, str)
+    finished = Signal(object, str)
+    job = Signal(str, str)
+
+
+class MoveClip(QUndoCommand):
+    def __init__(self, window, result, start):
+        placed = result["start"] is None
+        super().__init__("Place clip" if placed else "Nudge clip")
+        self.window, self.result = window, result
+        self.before = {k: result[k] for k in ("start", "nudge", "manual") if k in result}
+        self.after = dict(start=start, manual=placed or result.get("manual", False),
+                          nudge=0.0 if placed else result.get("nudge", 0) + (start - result["start"]))
+
+    def apply(self, state):
+        for key in self.after:
+            self.result.pop(key, None)
+        self.result.update(state)
+        window = self.window
+        view = window.timeline_view()
+        window.loading = True
+        try:
+            window.refresh()
+            window.select_key(key_for(self.result["path"]))
+            window.restore_view(view)
+        finally:
+            window.loading = False
+        window.exported = False
+
+    def redo(self):
+        self.apply(self.after)
+
+    def undo(self):
+        self.apply(self.before)
+
+
+class ExportDialog(QDialog):
+    descriptions = {
+        ".xml": "Linked picture and audio tracks for Premiere Pro and Resolve.",
+        ".fcpxml": "Connected clips with camera and audio roles.",
+        ".edl": "One decision list per camera and recorder mix.",
+        ".otio": "An editable timeline with external media references.",
+        ".aaf": "Linked picture and sound for editorial interchange.",
+    }
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Export sequence")
+        self.resize(660, 610)
+        layout = QVBoxLayout(self)
+        formats = QGridLayout()
+        self.formats = {}
+        for row, (title, (ext, _)) in enumerate(synco_core.EXPORTERS.items()):
+            check = QCheckBox(title)
+            check.setChecked(row == 0)
+            self.formats[title] = check
+            formats.addWidget(check, row, 0)
+            detail = QLabel(self.descriptions.get(ext, ext))
+            detail.setObjectName("secondary")
+            formats.addWidget(detail, row, 1)
+        layout.addLayout(formats)
+        form = QFormLayout()
+        self.sequence = QLineEdit(window.sequence.text())
+        self.project = QLineEdit(window.project_name)
+        self.project.setPlaceholderText(self.sequence.text())
+        self.sequence.textChanged.connect(self.project.setPlaceholderText)
+        form.addRow("Project", self.project)
+        self.fps = RateBox()
+        self.fps.addItems([window.fps.itemText(i) for i in range(window.fps.count())])
+        self.fps.setCurrentIndex(window.fps.currentIndex())
+        form.addRow("Sequence name", self.sequence)
+        form.addRow("Frame rate", self.fps)
+        self.path = QLineEdit()
+        self.folder = Path(window.settings.value("exportFolder", str(Path.home() / "Documents")))
+        self.custom_path = False
+        row = QHBoxLayout()
+        row.addWidget(self.path)
+        row.addWidget(button("Folder…", self.choose_folder))
+        row.addWidget(button("Custom name…", self.browse))
+        form.addRow("Output path", row)
+        layout.addLayout(form)
+        self.skip = QCheckBox("Leave out muted tracks")
+        layout.addWidget(self.skip)
+        self.drift_fix = QCheckBox("Correct clock drift")
+        self.drift_fix.setChecked(True)
+        self.drift_fix.setToolTip("AAF exports use the recorded speed.")
+        layout.addWidget(self.drift_fix)
+        self.rough = QCheckBox("Also export auto rough cut")
+        layout.addWidget(self.rough)
+        self.preview = QTableWidget(0, 3)
+        self.preview.setHorizontalHeaderLabels(("Track name", "Kind", "Clips"))
+        self.preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.preview.verticalHeader().hide()
+        self.preview.setAlternatingRowColors(True)
+        self.preview.setSelectionBehavior(QAbstractItemView.SelectRows)
+        layout.addWidget(self.preview)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.save = self.buttons.button(QDialogButtonBox.Save)
+        self.save.setText("Export")
+        self.save.setObjectName("primary")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.path.textEdited.connect(self.path_edited)
+        self.path.textChanged.connect(self.validate)
+        self.sequence.textChanged.connect(self.suggest_path)
+        self.project.textChanged.connect(self.suggest_path)
+        self.fps.currentIndexChanged.connect(self.show_tracks)
+        self.skip.toggled.connect(self.show_tracks)
+        self.drift_fix.toggled.connect(self.show_tracks)
+        self.preview.itemChanged.connect(self.rename)
+        for check in self.formats.values():
+            check.toggled.connect(self.format_changed)
+        self.suggest_path()
+        self.show_tracks()
+
+    def selected_formats(self):
+        return [title for title, check in self.formats.items() if check.isChecked()]
+
+    def extension(self):
+        selected = self.selected_formats()
+        return synco_core.EXPORTERS[selected[0]][0] if selected else ".xml"
+
+    def path_edited(self):
+        self.custom_path = True
+
+    def suggest_path(self):
+        if not self.custom_path:
+            filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.sequence.text().strip())[:220].rstrip(". ")
+            filename = filename or "Synco Multicam"
+            if Path(filename).is_reserved():
+                filename = "_" + filename
+            self.legacy_path = self.folder / (filename + self.extension())
+            self.suggested = self.legacy_path
+            if tools.preferences(self.window.settings)["versioned"]:
+                sequence = self.sequence.text() or tools.DEFAULT_SEQUENCE
+                version = 1
+                while True:
+                    self.suggested = tools.output_name(self.folder, self.project.text() or sequence,
+                                                       "sync", sequence, self.extension(), version)
+                    if not self.suggested.exists():
+                        break
+                    version += 1
+            self.path.setText(str(self.suggested))
+
+    def format_changed(self):
+        if self.custom_path and self.path.text().strip() and self.selected_formats():
+            path = Path(self.path.text().strip())
+            if path.name and path.suffix in {ext for ext, _ in synco_core.EXPORTERS.values()}:
+                self.path.setText(str(path.with_suffix(self.extension())))
+        else:
+            self.suggest_path()
+        self.validate()
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Export folder", str(self.folder))
+        if folder:
+            self.folder = Path(folder)
+            self.custom_path = False
+            self.suggest_path()
+
+    def browse(self):
+        ext = self.extension()
+        path, _ = QFileDialog.getSaveFileName(self, "Custom timeline filename",
+                                              self.path.text() if self.custom_path else str(self.legacy_path),
+                                              f"Timeline (*{ext})", options=QFileDialog.DontConfirmOverwrite)
+        if path:
+            self.custom_path = True
+            self.path.setText(path)
+
+    def show_tracks(self):
+        tracks = synco_core.build_tracks(self.window.results, self.window.sequence_fps(self.fps),
+                                         drift_fix=self.drift_fix.isChecked())
+        self.preview.blockSignals(True)
+        self.preview.setRowCount(0)
+        for track in tracks:
+            if self.skip.isChecked() and track["id"] in self.window.timeline.muted:
+                continue
+            row = self.preview.rowCount()
+            self.preview.insertRow(row)
+            for col, value in enumerate((self.window.timeline.names.get(track["id"], track["name"]),
+                                         track["kind"].title(), str(len(track["clips"])))):
+                item = QTableWidgetItem(value)
+                if col:
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                else:
+                    item.setData(Qt.UserRole, (track["id"], track["name"]))
+                self.preview.setItem(row, col, item)
+        self.preview.blockSignals(False)
+        self.validate()
+
+    def rename(self, item):
+        tid, default = item.data(Qt.UserRole)
+        name = item.text().strip() or default
+        self.window.rename_track(tid, name)
+        if name != item.text():
+            item.setText(name)
+
+    def validate(self):
+        self.save.setEnabled(bool(self.selected_formats() and self.path.text().strip() and self.preview.rowCount()))
+
+
+class SyncoApp(QMainWindow):
+    def __init__(self, settings=None, restore=True):
+        super().__init__()
+        self.settings = settings if settings is not None else QSettings("Synco", "Synco")
+        self.clips, self.results, self.dropped = {}, None, []
+        self.project_path = None
+        self.project_name = ""
+        self.export_formats = []
+        self.active_autosave = None
+        self.undo_stack = QUndoStack(self)
+        self.dirty, self.loading = False, True
+        self.busy = self.exported = self.closing = False
         self.cancel_event = threading.Event()
-        self.syncing = False
-        self.exported = False
-        self.sort_reverse = {}
-        self.fps = tk.StringVar(root, "Auto")
-        self.sequence = tk.StringVar(root, "Synco Multicam")
-        self.status = tk.StringVar(root, IDLE_HINT)
-        self.detail = tk.StringVar(root)
-        self.scale = root.winfo_fpixels("1i") / 96
-        px = self.pixels
+        self.tracks, self.frame, self.end_frame = [], 0, 0
+        self.rate = synco_core.DEFAULT_FPS
+        self.playing = self.resume_scrub = False
+        self.selected_header = None
+        self.audio = AudioTransport(self)
+        self.audio.advanced.connect(self.advance)
+        self.audio.failed.connect(self.audio_failed)
+        self.signals = WorkerSignals(self)
+        self.signals.release.connect(self.show_update)
+        self.signals.progress.connect(self.on_progress)
+        self.signals.finished.connect(self.worker_finished)
+        self.setWindowTitle("Synco")
+        self.setMinimumSize(1000, 640)
+        self.resize(1280, 800)
+        self.setAcceptDrops(True)
+        self.make_toolbar()
+        self.splitter = QSplitter(Qt.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(4)
+        self.setCentralWidget(self.splitter)
+        self.top = QSplitter(Qt.Horizontal)
+        self.top.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.top)
+        self.make_table()
+        self.make_viewer()
+        self.top.setSizes([780, 500])
+        self.make_timeline()
+        self.splitter.setSizes([448, 276])
+        self.make_status()
+        self.fps.currentIndexChanged.connect(self.refresh)
+        self.fps.currentIndexChanged.connect(self.mark_dirty)
+        self.sequence.textChanged.connect(self.mark_dirty)
+        self.undo_stack.cleanChanged.connect(self.update_title)
+        self.make_menus()
+        self.drop_border = QFrame(self)
+        self.drop_border.setObjectName("drop")
+        self.drop_border.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.drop_border.hide()
+        if restore:
+            if geometry := self.settings.value("geometry"):
+                self.restoreGeometry(geometry)
+            if state := self.settings.value("splitter"):
+                self.splitter.restoreState(state)
+        self.refresh()
+        self.loading = False
+        self.update_title()
+        self.autosave_timer = QTimer(self, interval=120000)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self.autosave_timer.start()
+        if restore:
+            QTimer.singleShot(0, self, self.offer_recovery)
 
-        root.title("Synco")
-        self.logos = {size: make_logo(root, size) for size in (64, 48, 32, 16)}
-        root.iconphoto(True, *self.logos.values())
-        root.geometry(f"{px(960)}x{px(550)}")
-        root.minsize(px(720), px(380))
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.option_add("*Font", "{Segoe UI} 10")
-        style = ttk.Style(root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10))
-        style.configure("TButton", padding=(px(10), px(5)))
-        style.configure("Treeview", rowheight=tkfont.Font(root=root, font=("Segoe UI", 10)).metrics("linespace") + 8)
-        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
-        style.configure("Horizontal.TProgressbar", background="#2f6fde", troughcolor="#ecebe8")
+    def make_menus(self):
+        bar = self.menuBar()
+        menu = bar.addMenu("&File")
 
-        panel = ttk.Frame(root, padding=px(16))
-        panel.pack(fill="both", expand=True)
-        toolbar = ttk.Frame(panel)
-        toolbar.pack(fill="x", pady=(0, px(12)))
-        self.add_files_button = self.button(toolbar, "Add Files", self.add_files)
-        self.add_folder_button = self.button(toolbar, "Add Folder", self.add_folder)
-        self.remove_button = self.button(toolbar, "Remove Selected", self.remove_selected)
-        self.clear_button = self.button(toolbar, "Clear", self.clear)
-        self.cancel_button = self.button(toolbar, "Cancel", self.cancel_event.set)
-        buttons_width = sum(b.winfo_reqwidth() + px(6) for b in toolbar.winfo_children())
-        logo = self.logos[min(self.logos, key=lambda size: abs(size - px(24)))]
-        brand = ttk.Label(toolbar, text="Synco", image=logo, compound="left", font=("Segoe UI", 13, "bold"))
-        brand.pack(side="right")
-        full_width = buttons_width + brand.winfo_reqwidth()
-        toolbar.bind("<Configure>", lambda e: brand.configure(text="Synco" if e.width >= full_width else ""))
+        def action(menu, title, callback, key=None):
+            item = menu.addAction(title)
+            item.triggered.connect(lambda: callback())
+            if key:
+                item.setShortcut(QKeySequence(key))
+            return item
 
-        workspace = ttk.Frame(panel)
-        table = ttk.Frame(workspace)
-        table.rowconfigure(0, weight=1)
-        table.columnconfigure(0, weight=1)
-        columns = ("Name", "Folder", "Type", "Duration", "Start", "Confidence", "Group", "Status")
-        self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="extended", height=3)
-        for column, width in zip(columns, (160, 120, 55, 80, 100, 96, 55, 205)):
-            self.tree.heading(column, text=column, command=lambda col=column: self.sort_by(col))
-            self.tree.column(column, width=px(width), minwidth=px(width // 2),
-                             anchor="w" if column in columns[:2] else "center",
-                             stretch=column == "Name")
-        self.tree.tag_configure("bad", foreground="#b00020")
-        self.tree.tag_configure("weak", foreground="#996000")
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        self.placeholder = ttk.Label(self.tree, text=IDLE_HINT, wraplength=px(480), justify="center")
-        self.placeholder.place(relx=0.5, rely=0.5, anchor="center")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(xscrollcommand=horizontal.set)
-        horizontal.grid(row=1, column=0, sticky="ew")
-        self.tree.bind("<<TreeviewSelect>>", self.selection_changed)
-        self.tree.bind("<Delete>", lambda event: self.remove_button.invoke())
-        self.tree.bind("<Control-a>", self.select_all)
-        root.bind("<Return>", lambda event: self.sync_button.invoke())
+        self.file_actions = [action(menu, title, callback, key) for title, callback, key in (
+            ("New", self.new_project, "Ctrl+N"), ("Open...", self.open_project, "Ctrl+O"),
+            ("Save", self.save_project, "Ctrl+S"), ("Save As...", self.save_as, "Ctrl+Shift+S"))]
+        self.recent_menu = menu.addMenu("Recent")
+        self.populate_recent()
+        self.file_actions.append(self.recent_menu.menuAction())
+        self.menu_export = action(menu, "Export...", self.export_button.click, "Ctrl+E")
+        self.menu_merge = action(menu, "Export Merged Clips...", self.export_merged)
+        self.menu_report = action(menu, "Export Report...", self.export_report)
+        self.file_actions.append(action(menu, "Batch...", self.batch))
+        action(menu, "Quit", self.close, "Ctrl+Q")
+        edit = bar.addMenu("&Edit")
+        self.undo_actions = []
+        for make, key in ((self.undo_stack.createUndoAction, "Ctrl+Z"),
+                          (self.undo_stack.createRedoAction, "Ctrl+Shift+Z")):
+            item = make(self)
+            item.setShortcut(QKeySequence(key))
+            edit.addAction(item)
+            self.undo_actions.append(item)
+        action(edit, "Select All", self.table.selectAll, "Ctrl+A")
+        self.menu_remove = action(edit, "Remove", self.remove_button.click, "Delete")
+        edit.addSeparator()
+        self.preferences_action = action(edit, "Preferences...", self.preferences)
+        view = bar.addMenu("&View")
+        action(view, "Single viewer", lambda: self.set_mode(False))
+        action(view, "Multicam viewer", lambda: self.set_mode(True))
+        action(view, "Zoom to fit", self.timeline.fit)
+        self.show_cut = view.addAction("Show rough cut")
+        self.show_cut.setCheckable(True)
+        self.show_cut.toggled.connect(self.refresh_cut)
+        help_menu = bar.addMenu("&Help")
+        action(help_menu, "About Synco", lambda: QMessageBox.about(
+            self, "About Synco", f"Synco {synco_core.__version__}\nSynchronizes camera and recorder clips by audio."))
+        action(help_menu, "Keyboard shortcuts", lambda: QMessageBox.information(
+            self, "Keyboard shortcuts", "Ctrl+N / O / S / Shift+S    New / Open / Save / Save As\n"
+            "Ctrl+I / Ctrl+Shift+O    Add files / folder\nCtrl+Enter / Ctrl+E    Sync / Export\n"
+            "Alt+Left / Right    Nudge one frame (Shift for ten)\nAlt+drag    Move a clip\n"
+            "Ctrl+Z / Ctrl+Shift+Z    Undo / Redo\nSpace    Play or pause\n"
+            "Left / Right    Step one frame (Shift for one second)\nHome / End    Start / end\n"
+            "Ctrl+A / Delete    Select all / Remove\nF2    Rename track"))
+        self.timeline.zoomChanged.connect(self.view_changed)
+        for scroll in (self.timeline.horizontalScrollBar(), self.timeline.verticalScrollBar()):
+            scroll.valueChanged.connect(self.view_changed)
 
-        options = ttk.Frame(panel)
-        ttk.Label(options, text="Sequence name").pack(side="left", padx=(0, px(6)))
-        self.sequence_entry = ttk.Entry(options, textvariable=self.sequence, width=20)
-        self.sequence_entry.pack(side="left", fill="x", expand=True, padx=(0, px(12)))
-        ttk.Label(options, text="FPS").pack(side="left", padx=(0, px(6)))
-        self.fps_box = ttk.Combobox(options, textvariable=self.fps, width=13, state="readonly",
-                                    values=("Auto", *FPS_CHOICES))
-        self.fps_box.pack(side="left", padx=(0, px(12)))
-        self.sync_button = self.button(options, "Sync", self.sync)
-        self.export_button = self.button(options, "Export XML", self.export)
+    def move_clip(self, key, start):
+        if not self.busy and key in self.model.positions:
+            r = self.model.rows[self.model.positions[key]].result
+            if r and r.get("start") != start:
+                self.undo_stack.push(MoveClip(self, r, start))
 
-        self.progress = ttk.Progressbar(panel, mode="determinate")
-        self.status_label = ttk.Label(panel, textvariable=self.status, justify="left")
-        self.status_label.pack(side="bottom", fill="x", pady=(px(6), 0))
-        self.progress.pack(side="bottom", fill="x")
-        options.pack(side="bottom", fill="x", pady=px(12))
-        detail_label = ttk.Label(panel, textvariable=self.detail)
-        detail_label.pack(side="bottom", fill="x")
-        workspace.pack(fill="both", expand=True)
-        table.pack(fill="both", expand=True)
-        self.timeline = Timeline(table, self)
+    def nudge(self, frames):
+        keys = self.selected_keys()
+        if len(keys) == 1:
+            key, = keys
+            start = self.model.rows[self.model.positions[key]].result.get("start")
+            if start is not None:
+                self.move_clip(key, max(0.0, start + frames / self.rate))
 
-        def wrap_labels(event):
-            width = max(1, event.width - px(32))
-            self.status_label.configure(wraplength=width)
-            detail_label.configure(wraplength=width)
+    def update_title(self):
+        self.modified = self.dirty or not self.undo_stack.isClean()
+        name = self.project_path.stem if self.project_path else "Untitled"
+        self.setWindowTitle(f"Synco - {name}" + ("*" if self.modified else ""))
 
-        panel.bind("<Configure>", wrap_labels)
-        self.update_controls()
-        self.poll_timer = root.after(100, self.poll_events)
-        root.bind("<Destroy>", self.stop_polling, add="+")
-        root.bind("<Map>", self.enable_drops, add="+")
+    def mark_dirty(self):
+        if not self.loading and not self.dirty:
+            self.dirty = True
+            self.update_title()
 
-    def pixels(self, value):
-        return round(value * self.scale)
+    def view_changed(self):
+        if self.clips:
+            self.mark_dirty()
 
-    def select_all(self, event):
-        self.tree.selection_set(self.tree.get_children())
-        return "break"
+    def timeline_view(self):
+        t = self.timeline
+        return [t.zoom, t.horizontalScrollBar().value(), t.verticalScrollBar().value()]
 
-    def show_selected_path(self):
-        selection = self.tree.selection()
-        self.detail.set(self.clips[selection[0]]["path"] if selection else "")
+    def restore_view(self, view):
+        zoom, horizontal, vertical = view
+        self.timeline.set_zoom(zoom)
+        self.timeline.horizontalScrollBar().setValue(horizontal)
+        self.timeline.verticalScrollBar().setValue(vertical)
 
-    def selection_changed(self, event):
-        if self.timeline.hovered is None:
-            self.show_selected_path()
-        self.timeline.select(self.tree.selection())
-        self.update_controls()
+    def recent(self):
+        return self.settings.value("recentProjects", [], type=list)
 
-    def enable_drops(self, event):
-        if event.widget != self.root or hasattr(self, "_drop_proc") or sys.platform != "win32":
+    def populate_recent(self):
+        self.recent_menu.clear()
+        for path in self.recent():
+            self.recent_menu.addAction(path).triggered.connect(lambda checked=False, p=path: self.open_project(p))
+
+    def remember(self):
+        path = str(self.project_path)
+        self.settings.setValue("recentProjects", [path, *(p for p in self.recent() if key_for(p) != key_for(path))][:5])
+        self.populate_recent()
+
+    def project_data(self, base):
+        return dict(format="synco-project", version=1, clips=synco_project.pack(self.clips, self.results, base),
+                    names=self.timeline.names, muted=sorted(self.timeline.muted), solo=sorted(self.timeline.solo),
+                    project_name=self.project_name, formats=self.export_formats,
+                    sequence=self.sequence.text(), fps=self.fps.currentIndex(), multicam=self.multi.isChecked(),
+                    view=self.timeline_view(), playhead=self.frame)
+
+    def save_project(self, path=None):
+        if path is None and self.project_path is None:
+            return self.save_as()
+        path = Path(path or self.project_path).absolute()
+        try:
+            synco_project.write(path, self.project_data(path.parent))
+        except (OSError, TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "Save project", str(exc))
+            return False
+        self.clear_autosave()
+        self.project_path = path
+        self.dirty = False
+        self.undo_stack.setClean()
+        self.update_title()
+        self.remember()
+        return True
+
+    def save_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save project", str(self.project_path or "Untitled.synco"),
+                                               "Synco projects (*.synco)")
+        return bool(path) and self.save_project(path)
+
+    def maybe_save(self):
+        if not self.modified:
+            return True
+        answer = QMessageBox.question(self, "Save project", "Save changes to this project?",
+                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        return answer == QMessageBox.Discard or (answer == QMessageBox.Save and self.save_project())
+
+    def locate_missing(self, paths):
+        names = "\n".join(str(p) for p in paths)
+        box = QMessageBox(QMessageBox.Warning, "Missing media", names, QMessageBox.Ok, self)
+        locate = box.addButton("Locate folder...", QMessageBox.ActionRole)
+        box.exec()
+        if box.clickedButton() == locate:
+            return QFileDialog.getExistingDirectory(self, "Locate missing media")
+
+    def apply_project(self, path, data, base, recovered=False):
+        clips, results, groups, relinked = synco_project.unpack(data["clips"], base, self.locate_missing)
+
+        def track_id(tid):
+            group, *rest = tid.rsplit("|", 3)
+            return "|".join([groups.get(group, group), *rest])
+
+        names = {track_id(k): v for k, v in data.get("names", {}).items()}
+        muted, solo = ({track_id(k) for k in data.get(field, [])} for field in ("muted", "solo"))
+        zoom, horizontal, vertical = map(int, data.get("view", [0, 0, 0]))
+        fps, playhead = int(data.get("fps", 0)), int(data.get("playhead", 0))
+        self.loading = True
+        try:
+            self.pause()
+            self.undo_stack.clear()
+            self.project_path, self.clips, self.results = path, clips, results
+            self.timeline.names, self.timeline.muted, self.timeline.solo = names, muted, solo
+            self.selected_header = self.viewer.selected = None
+            self.project_name = data.get("project_name", "")
+            self.export_formats = list(data.get("formats", []))
+            self.sequence.setText(data.get("sequence", "Synco Multicam"))
+            self.search.clear()
+            self.fps.blockSignals(True)
+            self.fps.setCurrentIndex(fps)
+            self.fps.blockSignals(False)
+            self.multi.setChecked(bool(data.get("multicam")))
+            self.single.setChecked(not self.multi.isChecked())
+            self.exported = False
+            self.refresh()
+            self.restore_view((zoom, horizontal, vertical))
+            self.seek(playhead / self.rate)
+            self.dirty = recovered or relinked
+            self.status.setText(f"Opened {path.name}" if path else IDLE_HINT)
+            self.update_title()
+        finally:
+            self.loading = False
+
+    def new_project(self):
+        if not self.busy and self.maybe_save():
+            self.clear_autosave()
+            self.apply_project(None, {"clips": []}, Path.cwd())
+
+    def open_project(self, path=None):
+        if self.busy:
+            return False
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(self, "Open project", "", "Synco projects (*.synco)")
+        if not path or not self.maybe_save():
+            return False
+        path = Path(path).absolute()
+        try:
+            self.apply_project(path, synco_project.read(path), path.parent)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "Open project", str(exc))
+            return False
+        self.clear_autosave()
+        self.remember()
+        return True
+
+    def autosave_path(self):
+        folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Synco" / "autosave"
+        name = self.project_path.name if self.project_path else "Untitled.synco"
+        return folder / (name + ".autosave")
+
+    def clear_autosave(self, path=None):
+        path = path or self.active_autosave
+        if path is None:
             return
         try:
-            shell = ctypes.windll.shell32
-            user = ctypes.windll.user32
-            hwnd, uint = wintypes.HWND, wintypes.UINT
-            long_ptr, wparam, lparam = ctypes.c_ssize_t, ctypes.c_size_t, ctypes.c_ssize_t
-            wndproc = ctypes.WINFUNCTYPE(long_ptr, hwnd, uint, wparam, lparam)
-            subclass = user.SetWindowLongPtrW if ctypes.sizeof(hwnd) == 8 else user.SetWindowLongW
-            subclass.argtypes = (hwnd, ctypes.c_int, long_ptr)
-            subclass.restype = long_ptr
-            forward = user.CallWindowProcW
-            forward.argtypes = (long_ptr, hwnd, uint, wparam, lparam)
-            forward.restype = long_ptr
-            shell.DragAcceptFiles.argtypes = (hwnd, wintypes.BOOL)
-            shell.DragAcceptFiles.restype = None
-            query = shell.DragQueryFileW
-            query.argtypes = (wintypes.HANDLE, uint, wintypes.LPWSTR, uint)
-            query.restype = uint
-            shell.DragFinish.argtypes = (wintypes.HANDLE,)
-            shell.DragFinish.restype = None
-            previous = {}
+            path.unlink(missing_ok=True)
+            if path == self.active_autosave:
+                self.active_autosave = None
+        except OSError as exc:
+            self.status.setText(str(exc))
 
-            @wndproc
-            def receive(window, message, wp, lp):
-                if message != 0x0233:
-                    return forward(previous[window], window, message, wp, lp)
+    def autosave(self):
+        if not self.modified or self.loading:
+            return
+        path = self.autosave_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            base = self.project_path.parent if self.project_path else path.parent
+            data = self.project_data(base)
+            data["project"] = str(self.project_path) if self.project_path else None
+            synco_project.write(path, data)
+            self.active_autosave = path
+        except (OSError, ValueError, TypeError) as exc:
+            self.status.setText(f"Autosave failed: {exc}")
+
+    def offer_recovery(self):
+        for path in sorted(self.autosave_path().parent.glob("*.synco.autosave"),
+                           key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                data = synco_project.read(path)
+                project = Path(data["project"]) if data.get("project") else None
+                if project and project.exists() and project.stat().st_mtime_ns >= path.stat().st_mtime_ns:
+                    continue
+                name = project.name if project else "Untitled"
+                answer = QMessageBox.question(self, "Recover project", f"Recover autosaved changes to {name}?",
+                                              QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+                if answer == QMessageBox.Yes:
+                    self.apply_project(project, data, project.parent if project else path.parent, True)
+                    self.active_autosave = path
+                    if project:
+                        self.remember()
+                    break
+                self.clear_autosave(path)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                self.status.setText(f"Recovery failed: {exc}")
+
+    def make_toolbar(self):
+        toolbar = QToolBar("Media and sequence")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        self.addToolBar(toolbar)
+        mark = QLabel()
+        mark.setPixmap(make_logo(32))
+        toolbar.addWidget(mark)
+        brand = QLabel("Synco")
+        brand.setObjectName("wordmark")
+        toolbar.addWidget(brand)
+        toolbar.addSeparator()
+
+        def action(title, glyph, slot, shortcut="", primary=False):
+            widget = button(title, slot, glyph, primary)
+            widget.setToolTip(f"{title} ({shortcut})" if shortcut else title)
+            if shortcut:
+                QShortcut(QKeySequence(shortcut), self, activated=widget.click)
+            toolbar.addWidget(widget)
+            return widget
+
+        self.add_files_button = action("Add Files", "files", self.add_files, "Ctrl+I")
+        self.add_folder_button = action("Add Folder", "folder", self.add_folder, "Ctrl+Shift+O")
+        self.remove_button = action("Remove", "remove", self.remove_selected)
+        self.remove_button.setToolTip("Remove selected clips (Del)")
+        self.clear_button = action("Clear", "clear", self.clear)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        toolbar.addWidget(spacer)
+        self.sequence_label = QLabel("Sequence name")
+        self.sequence_label.setObjectName("secondary")
+        self.sequence_label_action = toolbar.addWidget(self.sequence_label)
+        self.sequence = QLineEdit("Synco Multicam")
+        self.sequence.setAcceptDrops(False)
+        self.sequence.setFixedWidth(144)
+        self.sequence.setAccessibleName("Sequence name")
+        self.sequence.setToolTip("Sequence name")
+        toolbar.addWidget(self.sequence)
+        fps_label = QLabel(" FPS")
+        fps_label.setObjectName("secondary")
+        toolbar.addWidget(fps_label)
+        self.fps = RateBox()
+        self.fps.setAccessibleName("Sequence frame rate")
+        self.fps.addItems(("Auto", *FPS_CHOICES))
+        self.fps.setFixedWidth(144)
+        toolbar.addWidget(self.fps)
+        toolbar.addSeparator()
+        self.sync_button = action("Sync", "sync", self.sync, "Ctrl+Enter", True)
+        self.export_button = action("Export…", "export", self.export)
+        self.export_button.setToolTip("Export (Ctrl+E)")
+        for shortcut in ("Return", "Enter", "Ctrl+Return"):
+            QShortcut(QKeySequence(shortcut), self, activated=self.sync_button.click)
+
+    def make_table(self):
+        panel = QFrame()
+        panel.setObjectName("panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header, tools = section("Media pool", "media")
+        self.search = QLineEdit()
+        self.search.setAcceptDrops(False)
+        self.search.setAccessibleName("Search media")
+        self.search.setPlaceholderText("Search name or folder")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(220)
+        self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
+        tools.addWidget(self.search)
+        layout.addWidget(header)
+        self.table = QTableView()
+        self.model, self.proxy = ClipModel(), ClipProxy()
+        self.proxy.setSourceModel(self.model)
+        self.table.setModel(self.proxy)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(-1, Qt.AscendingOrder)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(27)
+        self.table.verticalHeader().setMinimumSectionSize(22)
+        self.table.setIconSize(QSize(16, 16))
+        head = self.table.horizontalHeader()
+        head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        head.setMinimumSectionSize(44)
+        for i, width in enumerate((185, 98, 64, 80, 110, 94, 58, 180)):
+            self.table.setColumnWidth(i, width)
+        head.setSectionResizeMode(7, QHeaderView.Stretch)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.table_menu)
+        self.table.selectionModel().selectionChanged.connect(self.selection_changed)
+        self.search.textChanged.connect(self.proxy.set_query)
+        layout.addWidget(self.table)
+        self.placeholder = QFrame(self.table.viewport())
+        self.placeholder.setObjectName("card")
+        box = QVBoxLayout(self.placeholder)
+        box.setContentsMargins(24, 16, 24, 16)
+        box.setSpacing(8)
+        logo = QLabel()
+        logo.setPixmap(make_logo(40))
+        box.addWidget(logo, 0, Qt.AlignCenter)
+        title = QLabel("Drop camera folders and the recorder audio here")
+        title.setObjectName("heading")
+        box.addWidget(title, 0, Qt.AlignCenter)
+        rule = QLabel("Add one folder per camera. Clips in that folder share a camera lane.")
+        rule.setObjectName("secondary")
+        box.addWidget(rule, 0, Qt.AlignCenter)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.card_folder = button("Add Folder", self.add_folder, "folder", True)
+        self.card_files = button("Add Files", self.add_files, "files")
+        actions.addWidget(self.card_folder)
+        actions.addWidget(self.card_files)
+        actions.addStretch()
+        box.addLayout(actions)
+        center = QVBoxLayout(self.table.viewport())
+        center.addWidget(self.placeholder, 0, Qt.AlignCenter)
+        self.top.addWidget(panel)
+
+    def make_viewer(self):
+        panel = QFrame()
+        panel.setMinimumWidth(280)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header, tools = section("Viewer", "video")
+        self.extra_cameras = QLabel()
+        tools.addWidget(self.extra_cameras)
+        self.single = button("Single", lambda: self.set_mode(False))
+        self.multi = button("Multicam", lambda: self.set_mode(True))
+        for widget in (self.single, self.multi):
+            widget.setCheckable(True)
+            tools.addWidget(widget)
+        self.single.setChecked(True)
+        layout.addWidget(header)
+        self.viewer = CameraGrid()
+        self.viewer.picked.connect(self.pick_tile)
+        layout.addWidget(self.viewer)
+        self.top.addWidget(panel)
+
+    def set_mode(self, multi):
+        if self.multi.isChecked() != multi or self.single.isChecked() == multi:
+            self.mark_dirty()
+        self.multi.setChecked(multi)
+        self.single.setChecked(not multi)
+        self.update_viewer()
+
+    def pick_tile(self, tid):
+        self.selected_header = tid
+        self.viewer.selected = tid
+        self.set_mode(False)
+
+    def pick_track(self, tid):
+        self.selected_header = tid
+        if self.timeline.headers[tid].track["kind"] == "video":
+            self.viewer.selected = tid
+            self.update_viewer()
+
+    def edit_track(self):
+        focus = QApplication.focusWidget()
+        if isinstance(focus, TrackName) and not self.busy:
+            focus.edit()
+            return
+        tid = self.selected_header or self.viewer.selected
+        if not self.busy and tid in self.timeline.headers:
+            self.timeline.headers[tid].name.edit()
+
+    def update_viewer(self):
+        extra = self.viewer.arrange(self.tracks, self.timeline.muted, self.timeline.solo, self.multi.isChecked())
+        self.extra_cameras.setText(f"+{extra}" if extra else "")
+        for tid, header in self.timeline.headers.items():
+            selected = tid == self.viewer.selected
+            if header.property("selected") != selected:
+                header.setProperty("selected", selected)
+                header.style().unpolish(header)
+                header.style().polish(header)
+        self.show_frame()
+
+    def rename_track(self, tid, text):
+        header = self.timeline.headers.get(tid)
+        if header:
+            text = text.strip() or header.track["name"]
+            header.name.setText(text)
+            header.name.setToolTip(text)
+        self.timeline.names[tid] = text
+        self.mark_dirty()
+        self.exported = False
+        self.show_frame()
+
+    def track_state_changed(self, kind):
+        self.mark_dirty()
+        if kind == "audio" and self.audio.mixer:
+            self.audio.mixer.set_state(self.timeline.muted, self.timeline.solo)
+        self.update_viewer()
+
+    def sequence_fps(self, combo=None):
+        choice = (combo or self.fps).currentText()
+        if choice.startswith("Auto"):
+            rates = self.video_rates()
+            return rates.most_common(1)[0][0] if rates else synco_core.DEFAULT_FPS
+        return float(choice)
+
+    def refresh_plan(self):
+        self.pause()
+        seconds = self.frame / self.rate
+        self.rate = synco_core._snap_rate(self.sequence_fps()).fps
+        self.tracks = synco_core.build_tracks(self.results or (), self.rate)
+        self.end_frame = max((c["end"] for t in self.tracks for c in t["clips"]), default=0)
+        self.frame = min(round(seconds * self.rate), self.end_frame)
+        self.timeline.refresh(self.model.rows, self.tracks, self.rate)
+        self.refresh_cut()
+        if self.selected_header not in self.timeline.headers:
+            self.selected_header = None
+        self.update_viewer()
+        self.transport.setEnabled(bool(self.end_frame))
+
+    def show_frame(self):
+        self.timeline.playhead = self.frame / self.rate
+        self.timeline.viewport().update()
+        self.clock.setText(f"{frame_timecode(self.frame, self.rate)}  /  {frame_timecode(self.end_frame, self.rate)}")
+        running = self.playing and self.audio.seconds() > self.audio.origin
+        for tid, tile in self.viewer.tiles.items():
+            tile.display(self.timeline.names.get(tid, tile.track["name"]), self.frame,
+                         self.rate, running, self.single.isChecked())
+
+    def play(self):
+        if self.playing or not self.end_frame:
+            return
+        if self.frame >= self.end_frame:
+            self.frame = 0
+        self.playing = self.audio.start(self.tracks, self.rate, self.frame / self.rate,
+                                        self.timeline.muted, self.timeline.solo)
+        self.play_button.setIcon(icon("pause" if self.playing else "play", TEXT))
+        self.show_frame()
+
+    def pause(self):
+        if self.playing:
+            self.frame = min(self.end_frame, round(self.audio.seconds() * self.rate))
+            self.audio.stop()
+            self.playing = False
+            self.play_button.setIcon(icon("play", TEXT))
+            self.meters({})
+            self.show_frame()
+
+    def audio_failed(self, message):
+        self.pause()
+        self.status.setText(message)
+
+    def seek(self, seconds):
+        resume = self.playing
+        self.pause()
+        frame = max(0, min(self.end_frame, round(seconds * self.rate)))
+        if frame != self.frame:
+            self.mark_dirty()
+        self.frame = frame
+        self.show_frame()
+        if resume and self.frame < self.end_frame:
+            self.play()
+
+    def stop(self):
+        self.pause()
+        self.seek(0)
+
+    def scrub_start(self):
+        self.resume_scrub = self.playing
+        self.pause()
+
+    def scrub_finish(self):
+        if self.resume_scrub and self.frame < self.end_frame:
+            self.play()
+        self.resume_scrub = False
+
+    def meters(self, levels):
+        for tid, header in self.timeline.headers.items():
+            if header.meter:
+                header.meter.setValue(min(100, round(100 * levels.get(tid, 0))))
+
+    def advance(self, seconds, levels):
+        frame = min(self.end_frame, floor(seconds * self.rate))
+        if frame != self.frame:
+            self.mark_dirty()
+            self.frame = frame
+            self.show_frame()
+            scroll = self.timeline.horizontalScrollBar()
+            x = self.frame / self.rate * self.timeline.pps
+            if not scroll.value() <= x < scroll.value() + scroll.pageStep():
+                scroll.setValue(int(x))
+        self.meters(levels)
+        if frame >= self.end_frame:
+            self.pause()
+            if self.loop.isChecked():
+                self.play()
+
+    def toggle_play(self):
+        self.pause() if self.playing else self.play()
+
+    def make_timeline(self):
+        panel = QFrame()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header, tools = section("Timeline", "timeline")
+        self.timeline = Timeline()
+        self.timeline.moveRequested.connect(self.move_clip)
+        for key, step in (("Left", -1), ("Right", 1)):
+            for prefix, frames in (("Alt+", step), ("Alt+Shift+", 10 * step)):
+                QShortcut(QKeySequence(prefix + key), self, activated=lambda n=frames: self.nudge(n))
+        self.timeline.trackPicked.connect(self.pick_track)
+        self.timeline.renamed.connect(self.rename_track)
+        self.timeline.stateChanged.connect(self.track_state_changed)
+        self.timeline.seekRequested.connect(self.seek)
+        self.timeline.scrubStarted.connect(self.scrub_start)
+        self.timeline.scrubFinished.connect(self.scrub_finish)
+        QShortcut(QKeySequence("F2"), self, activated=self.edit_track)
+        tools.insertSpacing(2, 12)
+        self.transport = QWidget()
+        controls = QHBoxLayout(self.transport)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(3)
+        for glyph, tip, callback in (("start", "Go to start (Home)", lambda: self.seek(0)),
+                                     ("play", "Play / pause (Space)", self.toggle_play),
+                                     ("stop", "Stop", self.stop),
+                                     ("end", "Go to end (End)", lambda: self.seek(self.end_frame / self.rate)),
+                                     (None, "Loop playback", lambda: None)):
+            control = button("" if glyph else "Loop", callback, glyph)
+            control.setToolTip(tip)
+            control.setAccessibleName(tip)
+            controls.addWidget(control)
+            if glyph == "play":
+                self.play_button = control
+            if not glyph:
+                self.loop = control
+                control.setCheckable(True)
+        self.clock = QLabel()
+        clock_font = QFont("Consolas", 10)
+        clock_font.setStyleHint(QFont.Monospace)
+        self.clock.setFont(clock_font)
+        controls.addSpacing(8)
+        controls.addWidget(self.clock)
+        tools.insertWidget(3, self.transport)
+        for key, action in (("Space", self.toggle_play), ("Home", lambda: self.seek(0)),
+                            ("End", lambda: self.seek(self.end_frame / self.rate)),
+                            ("K", self.pause), ("L", self.play)):
+            QShortcut(QKeySequence(key), self, activated=action)
+        for key, value, frames in (("Left", -1, True), ("Right", 1, True), ("Shift+Left", -1, False),
+                                   ("Shift+Right", 1, False), ("J", -5, False)):
+            QShortcut(QKeySequence(key), self, activated=lambda v=value, f=frames:
+                      self.seek(self.frame / self.rate + (v / self.rate if f else v)))
+        zoom = QLabel("Zoom")
+        zoom.setObjectName("secondary")
+        tools.addWidget(zoom)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 96)
+        self.slider.setFixedWidth(108)
+        self.slider.setAccessibleName("Timeline zoom")
+        tools.addWidget(self.slider)
+        tools.addWidget(button("Fit", self.timeline.fit))
+        self.slider.valueChanged.connect(self.timeline.set_zoom)
+        self.timeline.zoomChanged.connect(self.slider.setValue)
+        self.timeline.picked.connect(self.select_key)
+        self.timeline.menuRequested.connect(self.context_menu)
+        layout.addWidget(header)
+        layout.addWidget(self.timeline)
+        self.splitter.addWidget(panel)
+
+    def make_status(self):
+        bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
+        self.status = QLabel(IDLE_HINT)
+        self.status.setWordWrap(True)
+        bar.addWidget(self.status, 1)
+        self.progress = QProgressBar()
+        self.progress.setFixedSize(112, 6)
+        self.progress.setTextVisible(False)
+        bar.addPermanentWidget(self.progress)
+        self.cancel_button = button("Cancel", self.cancel_event.set)
+        bar.addPermanentWidget(self.cancel_button)
+        self.counts = QLabel()
+        self.counts.setObjectName("secondary")
+        bar.addPermanentWidget(self.counts)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "sequence"):
+            compact = self.width() < 1100
+            self.sequence_label_action.setVisible(not compact)
+            for btn, label in ((self.remove_button, "Remove"), (self.clear_button, "Clear")):
+                btn.setText("" if compact else label)
+                btn.setAccessibleName(label)
+            self.sequence.setFixedWidth(100 if self.width() < 1150 else 144)
+        if hasattr(self, "drop_border"):
+            self.drop_border.setGeometry(self.rect())
+
+    def dragEnterEvent(self, event):
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            self.drop_border.setGeometry(self.rect())
+            self.drop_border.raise_()
+            self.drop_border.show()
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self.drop_border.hide()
+        event.accept()
+
+    def dropEvent(self, event):
+        self.drop_border.hide()
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.acceptProposedAction()
+            if self.busy:
+                self.dropped.extend(paths)
+            else:
+                self.add_media(paths)
+
+    def selected_keys(self):
+        return {self.model.rows[self.proxy.mapToSource(index).row()].key
+                for index in self.table.selectionModel().selectedRows()}
+
+    def selection_changed(self):
+        keys = self.selected_keys()
+        self.timeline.select(keys)
+        self.remove_button.setEnabled(bool(keys) and not self.busy)
+        if hasattr(self, "menu_remove"):
+            self.menu_remove.setEnabled(self.remove_button.isEnabled())
+
+    def select_key(self, key):
+        index = self.model.index(self.model.positions[key], 0)
+        visible = self.proxy.mapFromSource(index)
+        if not visible.isValid():
+            self.search.clear()
+            visible = self.proxy.mapFromSource(index)
+        self.table.selectRow(visible.row())
+        self.table.scrollTo(visible)
+        self.table.setFocus()
+
+    def table_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if index.isValid():
+            key = self.model.rows[self.proxy.mapToSource(index).row()].key
+            self.context_menu(key, self.table.viewport().mapToGlobal(pos))
+
+    def context_menu(self, key, pos):
+        if key not in self.selected_keys():
+            self.select_key(key)
+        menu = QMenu(self)
+        remove = menu.addAction("Remove")
+        remove.setEnabled(not self.busy)
+        reveal = menu.addAction("Reveal in Explorer")
+        copy = menu.addAction("Copy path")
+        action = menu.exec(pos)
+        path = self.clips.get(key, {}).get("path")
+        if action == remove:
+            self.remove_selected()
+        elif action == reveal and path:
+            self.reveal(path)
+        elif action == copy and path:
+            QApplication.clipboard().setText(path)
+        menu.deleteLater()
+
+    def reveal(self, path):
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+
+    def refresh(self):
+        self.model.refresh(self.clips, self.results, synco_core._snap_rate(self.sequence_fps()).fps)
+        self.placeholder.setVisible(not self.clips)
+        self.update_auto_fps()
+        self.refresh_plan()
+        synced = sum(r["start"] is not None for r in self.results or ())
+        groups = len({r["component"] for r in self.results or () if r.get("component") is not None})
+        n = len(self.clips)
+        self.counts.setText(f"{n} clip{'s' if n != 1 else ''}  |  {synced} synced  |  "
+                            f"{groups} group{'s' if groups != 1 else ''}")
+        self.update_controls()
+
+    def check_updates(self):
+        feed = self.settings.value("updateUrl", "", type=str).strip()
+        if not feed or not self.settings.value("checkUpdates", False, type=bool):
+            return
+
+        def fetch():
+            release = synco_update.check_update(feed, synco_core.__version__)
+            if release:
                 try:
-                    paths = []
-                    for i in range(query(wp, 0xffffffff, None, 0)):
-                        buf = ctypes.create_unicode_buffer(query(wp, i, None, 0) + 1)
-                        if query(wp, i, buf, len(buf)):
-                            paths.append(buf.value)
-                    self.events.put(("drop", paths))
-                except Exception:
-                    pass
-                finally:
-                    shell.DragFinish(wp)
-                return 0
+                    self.signals.release.emit(*release)
+                except RuntimeError:
+                    pass  # The user closed the window during the request.
 
-            self._drop_proc = receive
-            for window in (int(self.root.wm_frame(), 16), self.tree.winfo_id()):
-                original = subclass(window, -4, ctypes.cast(receive, ctypes.c_void_p).value)
-                if not original:
-                    raise ctypes.WinError()
-                previous[window] = original
-                shell.DragAcceptFiles(window, True)
-        except Exception:
-            pass
+        threading.Thread(target=fetch, name="Synco update check", daemon=True).start()
 
-    def stop_polling(self, event):
-        if event.widget == self.root and self.poll_timer is not None:
-            self.root.after_cancel(self.poll_timer)
-            self.poll_timer = None
+    def show_update(self, version, url, notes):
+        banner = QToolBar("Update available", self)
+        banner.setMovable(False)
+        message = QLabel(f"Synco {version} is available.")
+        message.setTextFormat(Qt.PlainText)
+        message.setToolTip(f"<pre>{escape(notes)}</pre>" if notes else "")
+        banner.addWidget(message)
+        banner.addWidget(button("Download", lambda: QDesktopServices.openUrl(QUrl(url))))
+        banner.addWidget(button("Dismiss", banner.deleteLater))
+        self.addToolBar(Qt.BottomToolBarArea, banner)
 
-    def button(self, parent, text, command):
-        button = ttk.Button(parent, text=text, command=command)
-        button.pack(side="left", padx=(0, self.pixels(6)))
-        return button
+    def preferences(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Preferences")
+        layout = QFormLayout(dialog)
+        options = synco_cache.preferences(self.settings)
+        folder = QLineEdit(str(synco_cache.directory(options["cache_dir"])))
+        folder.setMinimumWidth(320)
+        browse = QPushButton("Browse…")
+        row = QHBoxLayout()
+        row.addWidget(folder)
+        row.addWidget(browse)
+        layout.addRow("Cache folder", row)
+        if os.environ.get("SYNCO_CACHE_DIR"):
+            folder.setReadOnly(True)
+            folder.setToolTip("Set by SYNCO_CACHE_DIR")
+            browse.setEnabled(False)
+        limit = QDoubleSpinBox()
+        limit.setRange(0, 100000)
+        limit.setSuffix(" GB")
+        limit.setValue(options["cache_limit"] / 1e9)
+        layout.addRow("Maximum size", limit)
+        clear = QPushButton()
+        layout.addRow(clear)
+
+        def selected():
+            return synco_cache.directory(folder.text().strip())
+
+        def refresh_size():
+            size = synco_cache.trim(selected())
+            clear.setText(f"Clear cache ({size / 1e6:,.2f} MB)")
+            clear.setEnabled(size > 0)
+
+        def choose():
+            chosen = QFileDialog.getExistingDirectory(dialog, "Cache folder", str(selected()))
+            if chosen:
+                folder.setText(chosen)
+                refresh_size()
+
+        def empty():
+            synco_cache.trim(selected(), 0)
+            refresh_size()
+
+        browse.clicked.connect(choose)
+        clear.clicked.connect(empty)
+        folder.editingFinished.connect(refresh_size)
+        refresh_size()
+        prefs = tools.preferences(self.settings)
+        naming = QCheckBox("Use versioned export names")
+        naming.setChecked(prefs["versioned"])
+        layout.addRow(naming)
+        minimum, maximum = QDoubleSpinBox(), QDoubleSpinBox()
+        for box, label, value in ((minimum, "Minimum shot", prefs["min_shot"]),
+                                  (maximum, "Maximum shot", prefs["max_shot"])):
+            box.setRange(.1, 600)
+            box.setValue(value)
+            box.setSuffix(" s")
+            layout.addRow(label, box)
+        minimum.valueChanged.connect(lambda v: maximum.setMinimum(v))
+        maximum.setMinimum(minimum.value())
+        updates = QCheckBox("Check for updates")
+        updates.setChecked(self.settings.value("checkUpdates", False, type=bool))
+        feed = QLineEdit(self.settings.value("updateUrl", "", type=str))
+        feed.setEnabled(updates.isChecked())
+        updates.toggled.connect(feed.setEnabled)
+        layout.addRow(updates)
+        layout.addRow("Update feed URL", feed)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            self.settings.setValue("checkUpdates", updates.isChecked())
+            self.settings.setValue("updateUrl", feed.text().strip())
+            if not folder.isReadOnly():
+                self.settings.setValue("cacheFolder", str(selected()))
+            self.settings.setValue("cacheGB", limit.value())
+            self.settings.setValue("versionedNames", naming.isChecked())
+            self.settings.setValue("minShot", minimum.value())
+            self.settings.setValue("maxShot", maximum.value())
+            self.refresh_cut()
+            synco_cache.trim(selected(), round(limit.value() * 1e9))
 
     def update_controls(self):
-        for widget, enabled in (
-            (self.add_files_button, True), (self.add_folder_button, True),
-            (self.remove_button, bool(self.tree.selection())),
-            (self.clear_button, bool(self.clips)), (self.sync_button, bool(self.clips)),
-            (self.export_button, any(r["start"] is not None for r in self.results or ())),
-            (self.sequence_entry, True), (self.fps_box, True),
-        ):
-            widget.state(["!disabled" if enabled and not self.busy else "disabled"])
-        self.cancel_button.state(["!disabled" if self.busy and self.syncing else "disabled"])
+        for widget in (self.add_files_button, self.add_folder_button, self.card_files,
+                       self.card_folder, self.sequence, self.fps):
+            widget.setEnabled(not self.busy)
+        for widget in (self.clear_button, self.sync_button):
+            widget.setEnabled(bool(self.clips) and not self.busy)
+        self.remove_button.setEnabled(bool(self.selected_keys()) and not self.busy)
+        self.export_button.setEnabled(not self.busy and any(r["start"] is not None for r in self.results or ()))
+        self.timeline.header_area.setEnabled(not self.busy)
+        for item in self.file_actions:
+            item.setEnabled(not self.busy)
+        self.menu_export.setEnabled(self.export_button.isEnabled())
+        self.menu_merge.setEnabled(not self.busy and any(r.get("start") is not None and r["info"].get("has_video")
+                                                        for r in self.results or ()))
+        self.menu_report.setEnabled(not self.busy and bool(self.results))
+        self.menu_remove.setEnabled(self.remove_button.isEnabled())
+        self.preferences_action.setEnabled(not self.busy)
+        for item, enabled in zip(self.undo_actions, (self.undo_stack.canUndo(), self.undo_stack.canRedo())):
+            item.setEnabled(enabled and not self.busy)
+        self.progress.setVisible(self.busy)
+        self.cancel_button.setVisible(self.busy)
+        self.cancel_button.setEnabled(self.busy and self.cancellable)
 
-    def start_worker(self, label, work, on_success, determinate=False):
-        self.busy = True
+    def start_worker(self, label, work, done, cancellable=False):
+        if self.busy:
+            return
+        self.busy, self.cancellable, self.on_success = True, cancellable, done
         self.cancel_event.clear()
-        self.status.set(label)
-        self.progress.configure(mode="determinate" if determinate else "indeterminate",
-                                maximum=100, value=0)
-        if not determinate:
-            self.progress.start(15)
+        self.status.setText(label)
+        self.progress.setRange(0, 0)
         self.update_controls()
 
         def run():
             try:
                 result = work()
             except Cancelled:
-                self.events.put(("cancelled",))
+                self.signals.finished.emit(None, "")
             except Exception as exc:
-                self.events.put(("error", str(exc) or type(exc).__name__))
+                self.signals.finished.emit(None, str(exc) or type(exc).__name__)
             else:
-                self.events.put(("done", on_success, result))
+                self.signals.finished.emit(result, "")
 
         threading.Thread(target=run, daemon=True).start()
 
-    def poll_events(self):
-        progress = None
+    def report_progress(self, done, total, message):
+        if self.cancel_event.is_set():
+            raise Cancelled()
+        self.signals.progress.emit(done, total, message)
+
+    def on_progress(self, done, total, message):
+        self.progress.setRange(0, max(1, total))
+        self.progress.setValue(done)
+        self.status.setText(message)
+
+    def worker_finished(self, result, error):
+        self.busy = False
+        if self.closing:
+            self.close()
+            return
         try:
-            while True:
-                try:
-                    kind, *data = self.events.get_nowait()
-                except queue.Empty:
-                    break
-                if kind == "drop":
-                    self.dropped.extend(data[0])
-                    continue
-                if kind == "progress":
-                    progress = data
-                    continue
-                progress = None
-                self.busy = False
-                cancelled = kind == "cancelled" or (self.syncing and self.cancel_event.is_set())
-                self.syncing = False
-                try:
-                    self.progress.stop()
-                    self.progress.configure(mode="determinate", value=0)
-                    if cancelled:
-                        if self.results is not None:
-                            self.progress.configure(maximum=1, value=1)
-                        self.status.set("Sync cancelled")
-                    elif kind == "error":
-                        self.status.set("Operation failed.")
-                        messagebox.showerror("Synco", data[0], parent=self.root)
-                    else:
-                        callback, result = data
-                        callback(result)
-                except Exception as exc:
-                    self.status.set("Operation failed.")
-                    messagebox.showerror("Synco", str(exc) or type(exc).__name__, parent=self.root)
-                finally:
-                    self.update_controls()
-            if progress is not None:
-                done, total, message = progress
-                self.progress.configure(maximum=max(1, total), value=done)
-                self.status.set(message)
-            if self.dropped and not self.busy:
-                paths, self.dropped = self.dropped, []
-                self.add_media(paths)
-        finally:
-            if self.poll_timer is not None:
-                self.poll_timer = self.root.after(100, self.poll_events)
+            if self.cancel_event.is_set():
+                self.status.setText("Sync cancelled" if self.on_success == self.sync_finished else
+                                    "Import cancelled" if self.on_success == self.media_added else "Export cancelled")
+            elif error:
+                raise RuntimeError(error)
+            else:
+                self.on_success(result)
+        except Exception as exc:
+            self.status.setText("Operation failed.")
+            QMessageBox.critical(self, "Synco", str(exc))
+        self.update_controls()
+        if self.dropped:
+            paths, self.dropped = self.dropped, []
+            self.add_media(paths)
 
     def add_files(self):
         patterns = " ".join(f"*{ext}" for ext in sorted(synco_core.MEDIA_EXTS))
-        paths = filedialog.askopenfilenames(parent=self.root, title="Add media files",
-                                            filetypes=[("Media files", patterns)])
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add media files", "", f"Media files ({patterns})")
         if paths:
             self.add_media(paths)
 
     def add_folder(self):
-        folder = filedialog.askdirectory(parent=self.root, title="Add media folder")
-        if folder:
+        if folder := QFileDialog.getExistingDirectory(self, "Add media folder"):
             self.add_media([folder])
 
     def add_media(self, paths, folder=None):
@@ -655,7 +2106,10 @@ class SyncoApp:
 
         def work():
             added, failures = [], []
+            pending = []
             for path, group in candidates(failures):
+                if self.cancel_event.is_set():
+                    raise Cancelled()
                 if path.suffix.lower() not in synco_core.MEDIA_EXTS:
                     continue
                 try:
@@ -667,6 +2121,9 @@ class SyncoApp:
                 if key in seen:
                     continue
                 seen.add(key)
+                pending.append((key, path, group))
+            for index, (key, path, group) in enumerate(pending):
+                self.report_progress(index, len(pending), f"Reading {path.name}")
                 try:
                     info = synco_core.probe(str(path))
                 except Exception as exc:
@@ -677,173 +2134,97 @@ class SyncoApp:
                 added.append((key, info))
             return added, failures
 
-        self.start_worker("Reading media…", work, self.media_added)
+        self.start_worker("Reading media…", work, self.media_added, cancellable=True)
 
     def media_added(self, outcome):
         added, failures = outcome
         if added:
             if not self.confirm_discard():
-                self.status.set("No new media added.")
+                self.status.setText("No new media added.")
                 return
-            self.invalidate_sync()
-            for key, info in added:
-                self.clips[key] = info
-                self.tree.insert("", "end", iid=key)
-                self.set_row(key, info)
-            self.refresh_folders()
+            self.results, self.exported = None, False
+            self.undo_stack.clear()
+            self.mark_dirty()
+            self.clips.update(added)
+            self.refresh()
         summary = f"Added {len(added)} clip(s)." if added else "No new media added."
         if failures:
             summary = failures[0]
             if len(failures) > 1:
                 summary += f" ... and {len(failures) - 1} more"
-        self.status.set(summary)
-
-    @staticmethod
-    def row(info, start, confidence):
-        path = Path(info["path"])
-        kind = "Video" if info.get("has_video") else "Audio" if info.get("has_audio") else ""
-        duration = timecode(info["duration"]) if "duration" in info else ""
-        return path.name, "", kind, duration, start, confidence
-
-    def set_row(self, key, info, result=None):
-        result = result or {}
-        start = result.get("start")
-        component = result.get("component")
-        score = result.get("confidence")
-        confidence = ""
-        tag = "bad"
-        if start is not None:
-            status, tag = "synced", "ok"
-            if result.get("reference"):
-                confidence = "reference"
-            elif score is not None:
-                weak = score < 2 * synco_core._CONFIDENCE_FLOOR
-                tag = "weak" if weak else "ok"
-                number = f"{score:.1f}".removesuffix(".0")
-                confidence = f"{'weak' if weak else 'good'} {number}"
-        elif "error" in result or "error" in info:
-            error = result.get("error") or info.get("error") or "Unknown error"
-            status = f"unreadable: {last_error(error)}"
-        elif info.get("has_audio") is False:
-            status = "no audio track"
-        elif result.get("ambiguous"):
-            status = "matches more than one place"
-        elif result:
-            status = "no match found"
-        else:
-            status, tag = "not synced", "ok"
-        values = self.row(info, timecode(start, True) if start is not None else "", confidence)
-        self.tree.item(key, tags=(tag,), values=(*values, component + 1 if component is not None else "", status))
-
-    def sort_by(self, column):
-        results = {os.path.normcase(os.path.abspath(r["path"])): r for r in self.results or ()}
-
-        def value(key):
-            if column == "Duration":
-                return self.clips[key].get("duration")
-            if column in ("Start", "Group", "Confidence"):
-                field = "component" if column == "Group" else column.lower()
-                return results.get(key, {}).get(field)
-            return self.tree.set(key, column).casefold()
-
-        rows = [(key, value(key)) for key in self.tree.get_children()]
-        reverse = self.sort_reverse.get(column, False)
-        for index, (key, _) in enumerate(sorted(rows, key=lambda row: (row[1] is None, row[1]),
-                                                reverse=reverse)):
-            self.tree.move(key, "", index)
-        self.sort_reverse[column] = not reverse
-
-    def refresh_folders(self):
-        if not self.clips:
-            self.placeholder.place(relx=0.5, rely=0.5, anchor="center")
-            return
-        self.placeholder.place_forget()
-        groups = {info["group"] for info in self.clips.values()}
-        try:
-            root = os.path.commonpath(groups)
-            labels = {group: os.path.relpath(group, root) for group in groups}
-        except ValueError:  # Groups on different drives have no common root.
-            labels = {}
-        for key, info in self.clips.items():
-            group = info["group"]
-            label = labels.get(group, ".")
-            self.tree.set(key, "Folder", (Path(group).name or group) if label == "." else label)
-
-    def invalidate_sync(self):
-        if self.results is not None:
-            self.results = None
-            self.timeline.refresh()
-            self.exported = False
-            self.update_auto_fps()
-            for key, info in self.clips.items():
-                self.set_row(key, info)
-            self.progress.configure(value=0)
+        self.status.setText(summary)
 
     def confirm_discard(self, closing=False):
-        busy = closing and self.busy
-        lines = ["An operation is in progress. Close Synco?"] if busy else []
-        if self.results and (not closing or not self.exported):
+        lines = ["An operation is in progress. Close Synco?"] if closing and self.busy else []
+        if self.results and not self.exported:
             lines.append(f"This discards the current sync of {len(self.results)} clips.")
-        return not lines or messagebox.askokcancel("Synco", "\n".join(lines), parent=self.root)
+        return not lines or QMessageBox.question(self, "Synco", "\n".join(lines),
+                                                 QMessageBox.Ok | QMessageBox.Cancel,
+                                                 QMessageBox.Cancel) == QMessageBox.Ok
 
-    def close(self):
-        if self.confirm_discard(closing=True):
+    def closeEvent(self, event):
+        if not self.closing and ((self.busy and QMessageBox.question(
+                self, "Synco", "An operation is in progress. Close Synco?", QMessageBox.Ok | QMessageBox.Cancel,
+                QMessageBox.Cancel) != QMessageBox.Ok) or not self.maybe_save()):
+            event.ignore()
+            return
+        self.pause()
+        if self.busy:
+            self.closing = True
             self.cancel_event.set()
-            self.root.destroy()
+            self.status.setText("Closing after the current operation…")
+            self.setEnabled(False)
+            event.ignore()
+            return
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("splitter", self.splitter.saveState())
+        self.clear_autosave()
+        event.accept()
 
     def remove_selected(self):
-        selected = self.tree.selection()
-        if any(self.tree.set(key, "Start") for key in selected):
-            self.exported = False
-        self.tree.delete(*selected)
-        for key in selected:
-            del self.clips[key]
+        removed = self.selected_keys()
+        if self.busy or not removed:
+            return
         if self.results is not None:
-            removed = set(selected)
-            self.results = [r for r in self.results
-                            if os.path.normcase(os.path.abspath(r["path"])) not in removed] or None
-            self.update_auto_fps()
-        self.refresh_folders()
-        self.timeline.refresh()
-        self.status.set(f"Removed {len(selected)} clip(s)." if self.clips else IDLE_HINT)
-        if self.results and not any(r["start"] is not None for r in self.results):
-            self.status.set(NO_POSITION)
-        self.update_controls()
+            if any(r["start"] is not None and key_for(r["path"]) in removed for r in self.results):
+                self.exported = False
+            self.results = [r for r in self.results if key_for(r["path"]) not in removed] or None
+        for key in removed:
+            del self.clips[key]
+        self.undo_stack.clear()
+        self.mark_dirty()
+        self.refresh()
+        self.status.setText(f"Removed {len(removed)} clip(s)." if self.clips else IDLE_HINT)
+        if self.results and not self.export_button.isEnabled():
+            self.status.setText(NO_POSITION)
 
     def clear(self):
-        if not self.confirm_discard():
-            return
-        self.tree.delete(*self.clips)
-        self.clips.clear()
-        self.invalidate_sync()
-        self.refresh_folders()
-        self.status.set(IDLE_HINT)
-        self.update_controls()
+        if self.confirm_discard():
+            self.undo_stack.clear()
+            self.mark_dirty()
+            self.clips.clear()
+            self.results, self.exported = None, False
+            self.refresh()
+            self.status.setText(IDLE_HINT)
 
     def sync(self):
         groups = {info["path"]: info["group"] for info in self.clips.values()}
-        self.syncing = True
-
-        def progress(done, total, message):
-            if self.cancel_event.is_set():
-                raise Cancelled()
-            self.events.put(("progress", done, total, message))
-
-        self.start_worker("Syncing clips…", lambda: synco_core.sync(groups, progress=progress, groups=groups),
-                          self.sync_finished, determinate=True)
+        options = synco_cache.preferences(self.settings)
+        self.start_worker("Syncing clips…", lambda: synco_core.sync(groups, progress=self.report_progress,
+                                                                    groups=groups, **options),
+                          self.sync_finished, cancellable=True)
 
     def sync_finished(self, results):
-        self.results = results
-        self.exported = False
-        for result in results:
-            key = os.path.normcase(os.path.abspath(result["path"]))
-            info = dict(result.get("info") or self.clips[key], path=result["path"], group=result["group"])
-            self.clips[key] = info
-            self.set_row(key, info, result)
-        self.refresh_folders()
-        self.timeline.refresh()
-        self.update_auto_fps()
-        self.progress.configure(maximum=1, value=1)
+        self.undo_stack.clear()
+        self.mark_dirty()
+        self.pause()
+        self.frame = 0
+        self.results, self.exported = results, False
+        self.export_formats = []
+        for r in results:
+            key = key_for(r["path"])
+            self.clips[key] = dict(r.get("info") or self.clips.get(key, {}), path=r["path"], group=r["group"])
+        self.refresh()
         count = sum(r["start"] is not None for r in results)
         groups = {r["component"] for r in results if r.get("component") is not None}
         status = f"Synced {count} of {len(results)} clips"
@@ -863,8 +2244,7 @@ class SyncoApp:
             status += "."
         if not count:
             status = NO_POSITION
-        self.status.set(status)
-        self.update_controls()
+        self.status.setText(status)
 
     def video_rates(self):
         return Counter(round(r["info"]["fps"], 3) for r in self.results or ()
@@ -874,23 +2254,158 @@ class SyncoApp:
         rates = self.video_rates()
         fps = rates.most_common(1)[0][0] if rates else synco_core.DEFAULT_FPS
         label = f"Auto ({rate_text(synco_core._snap_rate(fps).fps)})" if self.results else "Auto"
-        self.fps_box.configure(values=(label, *FPS_CHOICES))
-        if self.fps.get().startswith("Auto"):
-            self.fps.set(label)
+        self.fps.setItemText(0, label)
+
+    def refresh_cut(self):
+        options = tools.preferences(self.settings)
+        self.timeline.cut = (tools.rough_cut(self.results or [], self.rate, options["min_shot"], options["max_shot"])
+                             if self.show_cut.isChecked() else [])
+        self.timeline.viewport().update()
+
+    def deliverable_options(self, title, option):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QFormLayout(dialog)
+        project = QLineEdit(self.project_name)
+        project.setPlaceholderText(self.sequence.text() or tools.DEFAULT_SEQUENCE)
+        layout.addRow("Project", project)
+        check = QCheckBox(option)
+        layout.addRow(check)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        if project.text().strip() != self.project_name:
+            self.project_name = project.text().strip()
+            self.mark_dirty()
+        return check.isChecked()
+
+    def export_merged(self):
+        directory = QFileDialog.getExistingDirectory(self, "Export merged clips")
+        if not directory:
+            return
+        keep = self.deliverable_options("Export merged clips", "Keep camera audio as a second track")
+        if keep is None:
+            return
+        opts = dict(keep_camera=keep, versioned=tools.preferences(self.settings)["versioned"],
+                    project=self.project_name or self.sequence.text() or tools.DEFAULT_SEQUENCE)
+        self.start_worker("Merging clips…", lambda: tools.merge_clips(self.results, directory, **opts,
+                          progress=self.report_progress, cancel=self.cancel_event),
+                          lambda paths: self.status.setText(f"Exported {len(paths)} merged clips to {directory}"), True)
+
+    def export_report(self):
+        directory = QFileDialog.getExistingDirectory(self, "Export sync report")
+        if not directory:
+            return
+        pdf = self.deliverable_options("Export sync report", "Include a PDF copy")
+        if pdf is None:
+            return
+        sequence = self.sequence.text() or tools.DEFAULT_SEQUENCE
+        try:
+            paths = tools.export_report(self.results, directory, self.project_name or sequence, self.sequence_fps(),
+                                        self.export_formats, sequence=sequence, pdf=pdf,
+                                        versioned=tools.preferences(self.settings)["versioned"])
+            self.status.setText("Exported " + ", ".join(map(str, paths)))
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Export report", str(exc))
+
+    def batch(self):
+        source = QFileDialog.getExistingDirectory(self, "Choose the folder containing job folders")
+        if not source:
+            return
+        output = QFileDialog.getExistingDirectory(self, "Choose the export folder")
+        if not output:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Batch jobs")
+        layout = QVBoxLayout(dialog)
+        checks = {}
+        for title, (ext, _) in synco_core.EXPORTERS.items():
+            check = checks[ext[1:]] = QCheckBox(title)
+            check.setChecked(ext == ".xml")
+            layout.addWidget(check)
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(("Job", "Status"))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(table)
+        rows = {}
+        def update(name, state):
+            if name not in rows:
+                rows[name] = table.rowCount()
+                table.insertRow(rows[name])
+                table.setItem(rows[name], 0, QTableWidgetItem(name))
+            table.setItem(rows[name], 1, QTableWidgetItem(state))
+        for p in sorted(Path(source).iterdir()):
+            if p.is_dir() and p.name not in ("_done", "_failed") and p.resolve() != Path(output).resolve():
+                update(p.name, "Queued")
+        def start():
+            formats = [fmt for fmt, check in checks.items() if check.isChecked()]
+            if not formats:
+                return
+            launch.setEnabled(False)
+            for check in checks.values():
+                check.setEnabled(False)
+            # A separate process owns the offscreen Qt report renderer on its main thread.
+            args = [sys.executable, "-u", str(Path(synco_core.__file__)), "--batch", source, "--out", output]
+            for fmt in formats:
+                args.extend(["--format", fmt])
+            if not tools.preferences(self.settings)["versioned"]:
+                args.append("--legacy-names")
+            def work():
+                with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                        args, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
+                        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                    for line in proc.stdout:
+                        name, separator, state = line.rstrip().partition("\t")
+                        if separator:
+                            self.signals.job.emit(name, state)
+                    code = proc.wait()
+                    errors.seek(0)
+                    if code and (detail := errors.read().decode("utf-8", errors="replace").strip()):
+                        raise RuntimeError(detail)
+                    return code
+            self.start_worker("Processing batch…", work, lambda code: self.status.setText(
+                              "Batch finished with failed jobs" if code else "Batch finished"))
+        launch = button("Run batch", start, primary=True)
+        layout.addWidget(launch)
+        self.signals.job.connect(update)
+        dialog.exec()
+        self.signals.job.disconnect(update)
+        dialog.deleteLater()
 
     def export(self):
         results = self.results or []
         unsynced = [r for r in results if r["start"] is None]
         count = len(results) - len(unsynced)
         if not count:
-            self.status.set(NO_POSITION)
+            self.status.setText(NO_POSITION)
             return
+        self.pause()
+        dialog = ExportDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            dialog.deleteLater()
+            return
+        formats = dialog.selected_formats()
+        path = Path(dialog.path.text().strip()).expanduser().absolute()
+        sequence = dialog.sequence.text().strip() or "Synco Multicam"
+        skip = set(self.timeline.muted) if dialog.skip.isChecked() else set()
+        drift_fix = dialog.drift_fix.isChecked()
+        project = dialog.project.text().strip()
+        if self.project_name != project:
+            self.project_name = project
+            self.mark_dirty()
+        options = tools.preferences(self.settings)
+        automatic = options["versioned"] and not dialog.custom_path and path == dialog.suggested.absolute()
+        rough = dialog.rough.isChecked()
+        self.sequence.setText(sequence)
+        self.fps.setCurrentIndex(dialog.fps.currentIndex())
+        fps = self.sequence_fps()
+        dialog.deleteLater()
         rates = self.video_rates()
-        choice = self.fps.get()
-        if choice.startswith("Auto"):
-            fps = rates.most_common(1)[0][0] if rates else synco_core.DEFAULT_FPS
-        else:
-            fps = float(choice)
         sequence_rate = rate_text(synco_core._snap_rate(fps).fps)
         lines = []
         if unsynced:
@@ -902,60 +2417,189 @@ class SyncoApp:
             names = [rate_text(rate) for rate in sorted(rates)]
             listed = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
             lines.append(f"Clips are {listed} fps; the sequence will be {sequence_rate} fps")
-        if lines and not messagebox.askokcancel("Unsynced clips" if unsynced else "Sequence frame rate",
-                                                "\n".join(lines), parent=self.root, icon="warning"):
+        if lines and QMessageBox.warning(self, "Unsynced clips" if unsynced else "Sequence frame rate",
+                                         "\n".join(lines), QMessageBox.Ok | QMessageBox.Cancel,
+                                         QMessageBox.Cancel) != QMessageBox.Ok:
             return
-        sequence = self.sequence.get().strip() or "Synco Multicam"
-        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", sequence)[:240].rstrip(". ") or "Synco Multicam"
-        if Path(filename).is_reserved():
-            filename = "_" + filename
-        path = filedialog.asksaveasfilename(parent=self.root, title="Export XML",
-                                            initialfile=filename + ".xml",
-                                            defaultextension=".xml", filetypes=[("XML", "*.xml")])
-        if not path:
+        names = self.timeline.names.copy()
+        plan = synco_core._export_tracks(results, fps, names, skip, drift_fix)
+        count = len({id(c["result"]) for t in plan for c in t["clips"]})
+        videos = sum(t["kind"] == "video" for t in plan)
+        jobs, targets = [], []
+        for title in formats:
+            ext, exporter = synco_core.EXPORTERS[title]
+            if not path.name or path.is_dir() or not path.parent.is_dir():
+                QMessageBox.warning(self, "Export", "Choose a file in an existing folder.")
+                return
+            target = path.with_suffix(ext)
+            outputs = [p for _, p in synco_core._edl_outputs(plan, target)] if ext == ".edl" else [target]
+            if not outputs:
+                QMessageBox.warning(self, "Export", "EDL needs a video track or recorder channel 1.")
+                return
+            jobs.append((exporter, target))
+            targets.extend(outputs)
+        existing = [] if automatic else [p for p in targets if p.exists()]
+        if existing and QMessageBox.question(self, "Replace existing files?", "\n".join(map(str, existing)),
+                                              QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
 
         def work():
-            synco_core.export_xmeml(results, path, fps, seq_name=sequence)
-            return len(ET.parse(path).findall("sequence/media/video/track"))
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                extensions = [synco_core.EXPORTERS[t][0][1:] for t in formats]
+                if automatic or rough:
+                    entries = tools.sequence_entries(results, temp, sequence, fps, extensions, rough=rough,
+                                names=names, skip=skip, drift_fix=drift_fix,
+                                min_shot=options["min_shot"], max_shot=options["max_shot"])
+                    if automatic:
+                        return tools.publish(path.parent, entries, project or sequence, True)
+                    dest = [path.with_name(path.stem + legacy[len(tools.legacy_name(sequence)):])
+                            for _, _, _, legacy in entries]
+                    synco_core._publish_files([e[0] for e in entries], path.parent, set(existing), targets=dest)
+                    return dest
+                files = []
+                for exporter, target in jobs:
+                    output = Path(temp) / target.name
+                    files.extend(exporter(results, output, fps, seq_name=sequence, names=names,
+                                          skip=skip, drift_fix=drift_fix) or [output])
+                synco_core._publish_files(files, path.parent, set(existing))
+                return [path.parent / p.name for p in files]
 
-        def finished(tracks):
+        def finished(files):
             self.exported = True
-            summary = (f"Exported {count} clips on {tracks} video tracks at {sequence_rate} fps, "
-                       f"{len(unsynced)} skipped")
-            self.status.set(summary)
-            if messagebox.askyesno("Export XML", f"{summary}\n\nPremiere: File > Import\n"
-                                   "Resolve: File > Import > Timeline\n\nShow in Explorer?",
-                                   parent=self.root):
-                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            self.export_formats = [synco_core.EXPORTERS[t][0][1:] for t in formats]
+            self.settings.setValue("exportFolder", str(path.parent))
+            summary = (f"Exported {count} clips on {videos} video tracks at {sequence_rate} fps, "
+                       f"{len(results) - count} skipped")
+            self.status.setText(summary)
+            details = "\n".join(str(p) for p in files)
+            box = QMessageBox(QMessageBox.Information, "Export sequence",
+                              f"{summary}\n\nPremiere: File > Import\nResolve: File > Import > Timeline", QMessageBox.Ok, self)
+            box.setDetailedText(details)
+            if len(files) <= 9:
+                box.setInformativeText("\n".join(p.name for p in files))
+            show = box.addButton("Show in Explorer", QMessageBox.ActionRole)
+            box.exec()
+            if box.clickedButton() == show:
+                self.reveal(str(files[0]))
 
-        self.start_worker("Exporting XML…", work, finished)
+        self.start_worker("Exporting sequence…", work, finished)
+
+
+def report_image(results, fps):
+    from PySide6.QtCore import QBuffer, QIODevice
+    app = QApplication.instance()
+    if app is None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication([])
+        configure(app)
+    clips = {key_for(r["path"]): dict(r["info"], path=r["path"], group=r.get("group", "")) for r in results}
+    rate = synco_core._snap_rate(fps).fps
+    model = ClipModel()
+    model.refresh(clips, results, rate)
+    timeline = Timeline()
+    tracks = synco_core.build_tracks(results, rate)
+    timeline.setAttribute(Qt.WA_DontShowOnScreen)
+    timeline.resize(960, min(1400, 94 + (len(tracks) + 1) * timeline.lane_height))
+    timeline.refresh(model.rows, tracks, rate)
+    timeline.show()
+    timeline.fit()
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    try:
+        if not timeline.grab().save(buffer, "PNG"):
+            raise OSError("Timeline rendering failed")
+        return bytes(buffer.data())
+    finally:
+        timeline.close()
+        timeline.deleteLater()
+
+
+def wedding_demo():
+    rng = np.random.default_rng(114)
+    results = []
+    shots = (("Recorder", "ZOOM0001.WAV", 0, 140, None), ("Recorder", "ZOOM0002.WAV", 164, 108, None),
+             ("CamA", "A001_Arrival.mov", 4, 36, 68), ("CamA", "A002_Processional.mov", 44, 42, 57),
+             ("CamA", "A003_Vows.mov", 90, 48, 81), ("CamA", "A004_Toast.mov", 168, 46, 62),
+             ("CamA", "A005_First_dance.mov", 220, 50, 74), ("CamB", "B001_Details.mov", 8, 54, 48),
+             ("CamB", "B002_Rings.mov", 80, 54, 9.2), ("CamB", "B003_Speeches.mov", 170, 43, 65),
+             ("CamB", "B004_Reception.mov", 218, 44, 52), ("CamA", "A006_Room_tone.mov", None, 44, None),
+             ("CamB", "B005_Card_end.mov", None, 0, None))
+    for folder, name, start, duration, confidence in shots:
+        group = os.path.abspath(os.path.join("Wedding", folder))
+        video = folder != "Recorder"
+        info = dict(path=os.path.join(group, name), group=group, has_video=video, has_audio=True,
+                    duration=duration, channels=2, sample_rate=48000, fps=25 if video else None)
+        r = dict(info=info, path=info["path"], group=group, start=start, confidence=confidence,
+                 reference=not video)
+        if start is not None:
+            r.update(component=int(start >= 164), clock=start >= 164)
+        if duration:
+            t = np.arange(duration * 20) / 20
+            shape = .08 + np.abs(np.sin(.48 * t + rng.random()) * np.cos(.11 * t))
+            r["envelope"] = (shape * rng.uniform(.15, .96, t.size)).clip(0, 1).astype(np.float16)
+        else:
+            r["info"] = {}
+            r["error"] = "Invalid media data"
+        results.append(r)
+    return results
 
 
 def main():
-    try:
+    args = sys.argv[1:]
+    demo = args[:1] == ["--demo-screenshot"]
+    if demo:
+        if len(args) != 2:
+            raise SystemExit("Usage: synco_app.py --demo-screenshot OUT.png")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ["QT_SCALE_FACTOR"] = "1"
+    if os.name == "nt":
+        import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Synco.App")
-    except Exception:
-        pass
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        synco_core.require_ffmpeg()
-    except RuntimeError as exc:
-        messagebox.showerror("Synco", f"{exc}\n\nInstall FFmpeg with:\nwinget install Gyan.FFmpeg",
-                             parent=root)
-        root.destroy()
-        return
-    app = SyncoApp(root)
-    if sys.argv[1:]:
-        app.add_media(sys.argv[1:])
-    root.deiconify()
-    root.mainloop()
+    app = QApplication([sys.argv[0]])
+    configure(app)
+    if not demo:
+        try:
+            synco_core.require_ffmpeg()
+        except RuntimeError as exc:
+            QMessageBox.critical(None, "Synco", f"{exc}\n\nInstall FFmpeg with:\nwinget install Gyan.FFmpeg")
+            return 1
+    window = SyncoApp(restore=not demo)
+    window.show()
+    if not demo:
+        if window.settings.value("checkUpdates", False, type=bool):
+            log_dir = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "Synco"
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                logging.basicConfig(filename=log_dir / "updates.log", encoding="utf-8")
+            except OSError:
+                pass
+        window.check_updates()
+    if args and not demo:
+        app.processEvents()  # Finish startup recovery before opening command-line inputs.
+    if demo:
+        results = wedding_demo()
+        window.sequence.setText("Wedding Multicam")
+        window.sync_finished(results)
+        window.resize(1440, 920)
+        window.splitter.setSizes([334, 506])
+        window.set_mode(True)
+        window.rename_track(window.tracks[0]["id"], "Bride cam")
+        audio = [window.timeline.headers[t["id"]] for t in window.tracks if t["kind"] == "audio"]
+        audio[0].findChild(QPushButton, "solo").click()
+        audio[1].findChild(QPushButton, "mute").click()
+        window.seek(.4 * window.end_frame / window.rate)
+        window.select_key(key_for(results[3]["path"]))
+        app.processEvents()
+        shot = window.grab()
+        if not shot.save(args[1], "PNG"):
+            raise SystemExit(f"Could not save screenshot to {args[1]}")
+        return 0
+    if len(args) == 1 and Path(args[0]).suffix.lower() == ".synco":
+        window.open_project(args[0])
+    elif args:
+        window.add_media(args)
+    return app.exec()
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())

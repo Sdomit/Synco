@@ -1,22 +1,37 @@
-import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext, suppress
 from fractions import Fraction
+from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 from urllib.parse import quote
 
 import numpy as np
 
+import synco_cache
+
+__version__ = "0.1.0"
+
 
 def _executable(name):
+    if getattr(sys, "frozen", False):
+        for folder in (Path(sys.executable).parent, getattr(sys, "_MEIPASS", None)):
+            if folder:
+                binary = Path(folder) / (name + ".exe" if os.name == "nt" else name)
+                if binary.is_file():
+                    return str(binary)
     found = shutil.which(name)
     directory = os.environ.get("SYNCO_FFMPEG_DIR")
     return found or (shutil.which(name, path=directory) if directory else None)
@@ -33,13 +48,92 @@ def require_ffmpeg() -> None:
         raise RuntimeError("ffmpeg/ffprobe not found on PATH or in SYNCO_FFMPEG_DIR")
 
 
+_worker = threading.local()
+_LOAD_BYTES = 1536 * 1024 ** 2
+
+
+class _AnalysisPool:
+    def __init__(self, workers):
+        self.workers = workers
+        self.executor = ThreadPoolExecutor(workers, initializer=setattr, initargs=(_worker, "pool", self))
+        self.condition = threading.Condition()
+        self.processes = set()
+        self.stopped = False
+        self.loading = 0
+
+    def check(self):
+        if self.stopped:
+            raise RuntimeError("Sync cancelled")
+
+    @contextmanager
+    def reserve(self, size):
+        size = min(_LOAD_BYTES, max(1, size))
+        with self.condition:
+            self.condition.wait_for(lambda: self.stopped or self.loading + size <= _LOAD_BYTES)
+            self.check()
+            self.loading += size
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.loading -= size
+                self.condition.notify_all()
+
+    def ordered(self, fn, jobs, progress):
+        jobs = iter(jobs)
+        pending = deque()
+        def submit(job):
+            if not pending:
+                progress(job, False)
+            pending.append((job, self.executor.submit(fn, job)))
+
+        for job in islice(jobs, self.workers):
+            submit(job)
+        while pending:
+            job, future = pending.popleft()
+            while not wait((future,), timeout=.2).done:
+                progress(job, True)
+            yield future.result()
+            if pending:
+                progress(pending[0][0], False)
+            for job in islice(jobs, 1):
+                submit(job)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if kind is not None:
+            with self.condition:
+                self.stopped = True
+                self.condition.notify_all()
+                for proc in self.processes:
+                    with suppress(OSError):
+                        proc.kill()
+        self.executor.shutdown(wait=kind is None, cancel_futures=True)
+
+
 def _run(args):
     require_ffmpeg()
-    proc = subprocess.run(args, capture_output=True,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    pool = getattr(_worker, "pool", None)
+    if pool is None:
+        proc = subprocess.run(args, capture_output=True, creationflags=flags)
+        stdout, stderr = proc.stdout, proc.stderr
+    else:
+        with pool.condition:
+            pool.check()
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+            pool.processes.add(proc)
+        try:
+            with proc:
+                stdout, stderr = proc.communicate()
+        finally:
+            with pool.condition:
+                pool.processes.discard(proc)
     if proc.returncode:
-        raise RuntimeError(proc.stderr.decode(errors="replace").strip() or f"{args[0]} failed")
-    return proc.stdout
+        raise RuntimeError(stderr.decode(errors="replace").strip() or f"{args[0]} failed")
+    return stdout
 
 
 def _number(value):
@@ -90,7 +184,10 @@ def _band_energy(samples, sr):
     size = 4096
     band = slice(math.ceil(100 * size / sr), int(3500 * size / sr) + 1)
     energy = 0.0
+    pool = getattr(_worker, "pool", None)
     for pos in range(0, len(samples), size):
+        if pool is not None:
+            pool.check()
         block = samples[pos:pos + size]
         spectrum = np.fft.rfft(block - block.mean(dtype=np.float64), n=size)
         energy += np.sum(np.abs(spectrum[band]) ** 2)
@@ -250,7 +347,9 @@ def _peak(long, window, sr, cache):
     width = len(window)
     n = _fft_size(len(long) + 20 * sr - 1)
     if n not in cache:
-        cache[n] = _phat(long, n, sr)
+        with cache.get("lock", nullcontext()):
+            if n not in cache:
+                cache[n] = _phat(long, n, sr)
     spectrum = _phat(_taper(window.copy(), sr)[::-1], n, sr)
     spectrum *= cache[n]
     cc = np.fft.irfft(spectrum, n).astype(np.float32, copy=False)
@@ -332,6 +431,8 @@ def _match(a, b, sr, min_confidence, cache):
     spectra = {}
     windows = {start: short.samples[start:start + width] for start in starts}
     for first in starts:
+        if pool := getattr(_worker, "pool", None):
+            pool.check()
         peaks = _peak(long.samples, windows[first], sr, cache)
         matches = []
         single = None
@@ -450,10 +551,80 @@ def _place_components(components, results):
             cursor = max(cursor, start + durations[number] + 10.0)
 
 
-def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None) -> list[dict]:
-    paths = list(paths)
+def _clock_fit(parent, child, offset, sr, threshold):
+    shift = round(offset * sr)
+    first, last = max(0, -shift), min(len(child), len(parent) - shift)
+    if last - first < 120 * sr:
+        return offset, None
+    width = 8 * sr
+    offsets = []
+    for pos in (first, last - width):
+        ref = _Clip(parent.samples[pos + shift:pos + shift + width], sr)
+        cam = _Clip(child.samples[pos:pos + width], sr)
+        lag, score, repeated = _match(ref, cam, sr, threshold, {})
+        if repeated or score < max(threshold, _CONFIDENCE_FLOOR):
+            return offset, None
+        offsets.append(shift / sr + lag)
+    slope = (offsets[1] - offsets[0]) * sr / (last - width - first)
+    return offsets[0] - slope * (first + width / 2) / sr, slope
+
+
+def _analyze(path, group, sr, folder, pool):
+    result = dict(path=str(path), group=group, info={}, start=None, confidence=None,
+                  reference=False, nudge=0.0, manual=False, drift_ppm=None)
+    base = body = samples = None
+    try:
+        pool.check()
+        if folder is not None:
+            with suppress(OSError):
+                revision = synco_cache.revision(path)
+                base = synco_cache.entry(folder, path, sr)
+                body = synco_cache.metadata(base, revision)
+        info = result["info"] = dict(body["info"], path=str(path)) if body else probe(path)
+        if info["has_audio"]:
+            duration = info["duration"]
+            channels = max(info.get("audio_streams") or [1])
+            # Include mono normalization and multichannel scoring buffers.
+            size = max(2 * duration, 3 * channels * min(duration, _AUDIO_SCORE_SECONDS)) * sr * 4
+            with pool.reserve(size if duration > 0 else _LOAD_BYTES):
+                mono, envelope = synco_cache.arrays(base, body) if body else (None, None)
+                if mono is None:
+                    mono = load_audio(path, sr, info=info)
+                    pool.check()
+                    peaks = np.maximum.reduceat(np.abs(mono), np.arange(0, len(mono), sr // 20))
+                    peak = peaks.max(initial=0)
+                    envelope = (peaks / peak if peak else peaks).astype(np.float16)
+                    if base:
+                        with suppress(OSError):
+                            synco_cache.save(base, revision, info, mono, envelope)
+                result["envelope"] = envelope
+                samples = _Clip(mono, sr)
+                del mono
+        elif base and not body:
+            with suppress(OSError):
+                synco_cache.save(base, revision, info, None, None)
+        if body:
+            with suppress(OSError):
+                os.utime(base.with_suffix(".json"))
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result, samples
+
+
+def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None, cache=True,
+         workers=None, cache_dir=None, cache_limit=synco_cache.DEFAULT_LIMIT) -> list[dict]:
+    maximum = min(8, os.cpu_count() or 1)
+    folder = synco_cache.directory(cache_dir) if cache else None
+    with _AnalysisPool(maximum if workers is None else min(maximum, workers)) as pool:
+        results = _sync(list(paths), progress, min_confidence, groups, folder, pool)
+    if folder is not None:
+        synco_cache.trim(folder, cache_limit)
+    return results
+
+
+def _sync(paths, progress, min_confidence, groups, folder, pool):
     group_keys = {Path(p): str(key) for p, key in (groups or {}).items()}
-    total = len(paths) + max(0, len(paths) - 1)
+    total = len(paths) + math.comb(len(paths), 2)
     matched = 0
 
     def report(done, message):
@@ -462,19 +633,18 @@ def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None)
 
     results, audio = [], {}
     sr = 8000
-    for i, path in enumerate(paths):
-        report(i, f"Reading {Path(path).name}")
+
+    def analyze(path):
         group = group_keys.get(Path(path), str(Path(path).parent))
-        result = dict(path=str(path), group=group, info={}, start=None, confidence=None, reference=False)
+        return _analyze(path, group, sr, folder, pool)
+
+    def reading(path, waiting):
+        report(len(results), f"Reading {Path(path).name}")
+
+    for i, (result, samples) in enumerate(pool.ordered(analyze, paths, reading)):
         results.append(result)
-        try:
-            info = result["info"] = probe(path)
-            if info["has_audio"]:
-                samples = _Clip(load_audio(path, sr, info=info), sr)
-                if len(samples):
-                    audio[i] = samples
-        except Exception as exc:
-            result["error"] = str(exc)
+        if samples:
+            audio[i] = samples
 
     single_camera = (len({results[i]["group"] for i in audio}) == 1
                      and all(results[i]["info"]["has_video"] for i in audio))
@@ -488,11 +658,11 @@ def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None)
     order = {i: recording_order(i) for i in audio}
     # ponytail: sparse frontiers can still be quadratic; an unmatched pair needs one full FFT
     # search per window. Cache one reference spectrum. Use fingerprints to shortlist long takes.
-    # Window lags measure drift; clips are not time-stretched. Fit a clock rate for retiming.
     while remaining:
         seed = min(remaining, key=lambda i: (-len(audio[i]), order[i]))
         remaining.remove(seed)
         starts = {seed: 0.0}
+        scales = {seed: 1.0}
         frontier = [seed]
         while frontier and remaining:
             pairs, best = {}, {}
@@ -505,21 +675,46 @@ def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None)
                     long = parent if len(audio[parent]) >= len(audio[i]) else i
                     pairs.setdefault(long, []).append((min(len(audio[parent]), len(audio[i])), parent, i))
             comparisons = matched + sum(len(edges) for edges in pairs.values())
-            total = len(paths) + comparisons
-            for long, edges in pairs.items():
-                cache = {}
-                for _, parent, i in sorted(edges):
-                    report(len(paths) + matched,
-                           f"Matching {Path(paths[i]).name} ({matched + 1} of {comparisons})")
-                    matched += 1
-                    offset, score, repeated = _match(audio[parent], audio[i], sr, min_confidence, cache)
-                    if repeated:
-                        ambiguous.add(i)
-                    if score and (i not in best or score > best[i][0]):
-                        best[i] = score, starts[parent] + offset
-                cache.clear()
-            for i, (score, start) in best.items():
-                starts[i] = start
+            # Each remaining pair can only be matched once. Tighten the upper
+            # bound each round so the displayed percentage never goes backwards.
+            total = len(paths) + comparisons + math.comb(len(remaining), 2)
+
+            def jobs():
+                for edges in pairs.values():
+                    spectra = {"lock": threading.Lock()}
+                    for _, parent, i in sorted(edges):
+                        yield parent, i, spectra
+
+            def compare(job):
+                parent, i, spectra = job
+                return parent, i, _match(audio[parent], audio[i], sr, min_confidence, spectra)
+
+            def matching(job, waiting):
+                prefix = "Waiting for" if waiting else "Matching"
+                report(len(paths) + matched,
+                       f"{prefix} {Path(paths[job[1]]).name} ({matched + 1} of {comparisons})")
+
+            for parent, i, (offset, score, repeated) in pool.ordered(compare, jobs(), matching):
+                matched += 1
+                if repeated:
+                    ambiguous.add(i)
+                if score and (i not in best or score > best[i][0]):
+                    best[i] = score, parent, offset
+            def fit(i):
+                score, parent, offset = best[i]
+                offset, slope = _clock_fit(audio[parent], audio[i], offset, sr, min_confidence)
+                return i, score, parent, offset, slope
+
+            def fitting(i, waiting):
+                if waiting:
+                    report(len(paths) + matched, f"Checking drift for {Path(paths[i]).name}")
+
+            for i, score, parent, offset, slope in pool.ordered(fit, best, fitting):
+                starts[i] = starts[parent] + offset * scales[parent]
+                scales[i] = scales[parent] * (1 + (slope or 0))
+                ppm = (scales[i] - 1) * 1e6
+                if slope is not None and abs(ppm) >= 5:
+                    results[i]["drift_ppm"] = ppm
                 results[i]["confidence"] = score
             remaining.difference_update(best)
             frontier = list(best)
@@ -547,6 +742,10 @@ class _FrameRate(NamedTuple):
     @property
     def fps(self):
         return self.timebase * 1000 / 1001 if self.ntsc else self.timebase
+
+    @property
+    def fraction(self):
+        return Fraction(self.timebase * 1000, 1001) if self.ntsc else Fraction(self.timebase)
 
 
 def _snap_rate(fps):
@@ -587,13 +786,9 @@ def _timecode(parent, rate, value=None, seconds=0):
     base = rate.timebase
     if value:
         try:
-            h, m, s, f = map(int, value.replace(";", ":").split(":"))
+            frame = _tc_frame(value, rate)
         except ValueError:
-            value, h, m, s, f = "00:00:00:00", 0, 0, 0, 0
-        minutes = 60 * h + m
-        frame = (60 * minutes + s) * base + f
-        if ";" in value:
-            frame -= round(base / 15) * (minutes - minutes // 10)
+            value, frame = "00:00:00:00", 0
     else:
         frame = round(seconds * rate.fps)
         sec, f = divmod(frame, base)
@@ -636,12 +831,17 @@ class _Placement(NamedTuple):
     end: int
 
 
-def _plan_lanes(clips, fps):
+def _speed(result, drift_fix):
+    ppm = result.get("drift_ppm")
+    return 1 / (1 + ppm / 1e6) if drift_fix and ppm is not None and abs(ppm) >= 5 else 1.0
+
+
+def _plan_lanes(clips, fps, drift_fix):
     lanes = []
     tolerance = round(fps)
     for num, result in sorted(clips, key=lambda entry: entry[1]["start"]):
         start = round(result["start"] * fps)
-        end = start + round(result["info"]["duration"] * fps)
+        end = start + round(result["info"]["duration"] * fps / _speed(result, drift_fix))
         lane = next((lane for lane in lanes if lane[-1].end <= start + tolerance), None)
         if lane is None:
             lane = []
@@ -652,7 +852,7 @@ def _plan_lanes(clips, fps):
     return lanes
 
 
-def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
+def build_tracks(results, fps, *, drift_fix=False):
     groups = {}
     for num, result in enumerate(results, 1):
         if "has_video" not in result.get("info", {}):
@@ -661,8 +861,64 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
         clips = groups.setdefault(key, [])
         if result["start"] is not None:
             clips.append((num, result))
-    if not any(groups.values()):
+    rate = _snap_rate(fps)
+    tracks = []
+    for (group, video), clips in sorted(groups.items(), key=lambda pair: pair[0][1]):
+        lanes = _plan_lanes(clips, rate.fps, drift_fix)
+        label = PureWindowsPath(group).name or str(group)
+        channels = max((r["info"]["channels"] or 1 for _, r in clips if r["info"]["has_audio"]), default=0)
+        for index, lane in enumerate(lanes):
+            edits = []
+            for _, r, start, end in lane:
+                speed = _speed(r, drift_fix)
+                source_frames = r["info"]["duration"] * rate.fps
+                out = round(source_frames) if end - start == round(source_frames / speed) else round((end - start) * speed)
+                edits.append(dict(result=r, start=start, end=end, speed=speed, **{"in": 0, "out": out}))
+            for channel in range(0 if video else 1, channels + 1):
+                if channel:
+                    kind, code = "audio", "VA" if video else "A"
+                    name = f"{label} A{channel}" + (f" L{index + 1}" if len(lanes) > 1 else "")
+                    selected = [c for c in edits if c["result"]["info"]["has_audio"]
+                                and channel <= (c["result"]["info"]["channels"] or 1)]
+                else:
+                    kind, code = "video", "V"
+                    name = label + (f" V{index + 1}" if len(lanes) > 1 else "")
+                    selected = edits
+                tracks.append(dict(id=f"{group}|{code}|{index}|{channel}", kind=kind, group=group,
+                                   lane=index, channel=channel, name=name, clips=selected))
+    # xmeml serializes all picture tracks, then the recorder and camera audio tracks.
+    return sorted(tracks, key=lambda track: track["kind"] == "audio")
+
+
+def _export_tracks(results, fps, names, skip=None, drift_fix=True):
+    tracks = build_tracks(results, fps, drift_fix=drift_fix)
+    if skip:
+        tracks = [track for track in tracks if track["id"] not in skip]
+    if not tracks:
         raise ValueError("No synced clips to export")
+    for track in tracks:
+        if names and track["id"] in names:
+            track["name"] = names[track["id"]]
+    return tracks
+
+
+def _sequence_size(results):
+    groups = {}
+    for r in results:
+        info = r.get("info", {})
+        if info.get("has_video"):
+            group = groups.setdefault(r.get("group", str(Path(r["path"]).parent)), Counter())
+            if r.get("start") is not None:
+                group[info.get("width") or 1920, info.get("height") or 1080] += 1
+    sizes = Counter()
+    for group in groups.values():
+        sizes.update(group)
+    return max(sizes, key=sizes.get) if sizes else (1920, 1080)
+
+
+def export_xmeml(results, out_path, fps, seq_name="Synco Multicam", names=None, *, skip=None, drift_fix=True, _tracks=None) -> None:
+    results = [dict(r) for r in results] if _tracks is None else list(results)
+    tracks = _tracks if _tracks is not None else _export_tracks(results, fps, names, skip, drift_fix)
     rate = _snap_rate(fps)
     root = ET.Element("xmeml", version="5")
     seq = ET.SubElement(root, "sequence", id="sequence-1")
@@ -672,9 +928,7 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
     _timecode(seq, rate)
     media = ET.SubElement(seq, "media")
     video, audio = (ET.SubElement(media, kind) for kind in ("video", "audio"))
-    sizes = Counter((r["info"].get("width") or 1920, r["info"].get("height") or 1080)
-                    for (_, is_video), clips in groups.items() if is_video for _, r in clips)
-    width, height = max(sizes, key=sizes.get) if sizes else (1920, 1080)
+    width, height = _sequence_size(results)
     _video_format(ET.SubElement(video, "format"), dict(width=width, height=height), rate)
     _tag(audio, "numOutputChannels", 2)
     _audio_format(ET.SubElement(audio, "format"), 48000)
@@ -685,50 +939,61 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
     for channel in (1, 2):
         _tag(ET.SubElement(group, "channel"), "index", channel)
     files = {}
-    track_counts = {"video": 0, "audio": 0}
-
-    def add_track(kind):
-        track_counts[kind] += 1
-        parent = video if kind == "video" else audio
-        return ET.SubElement(parent, "track"), track_counts[kind]
-
-    placements, outputs = [], []
-    for (_, is_video), clips in sorted(groups.items(), key=lambda entry: entry[0][1]):
-        channels = max((r["info"]["channels"] or 1 for _, r in clips if r["info"]["has_audio"]), default=0)
-        for lane in _plan_lanes(clips, rate.fps):
-            video_track = add_track("video") if is_video else None
-            audio_tracks = [add_track("audio") for _ in range(channels)]
-            outputs.extend((track, 1 + ch % 2) for ch, (track, _) in enumerate(audio_tracks))
-            placements.extend((num, result, start, end, video_track, audio_tracks)
-                              for num, result, start, end in lane)
-
+    counts = Counter()
+    numbers = {id(result): i for i, result in enumerate(results, 1)}
+    placements = {}
     last_frame = 0
-    for num, result, start, end, video_track, audio_tracks in placements:
-        info, path = result["info"], Path(os.path.abspath(result["path"]))
-        length = round(info["duration"] * rate.fps)
-        last_frame = max(last_frame, end)
-        tracks = [("video", 1, video_track)] if video_track else []
-        if info["has_audio"]:
-            for channel in range(1, (info["channels"] or 1) + 1):
-                tracks.append(("audio", channel, audio_tracks[channel - 1]))
-
-        links = []
-        for kind, channel, (track, index) in tracks:
-            clip_index = len(track) + 1
-            item = ET.SubElement(track, "clipitem", id=f"clip-{num}-{kind}-{channel}")
+    for track in tracks:
+        kind, channel = track["kind"], track["channel"] or 1
+        counts[kind] += 1
+        node = ET.SubElement(video if kind == "video" else audio, "track")
+        for clip_index, clip in enumerate(track["clips"], 1):
+            result = clip["result"]
+            num = numbers[id(result)]
+            info, path = result["info"], Path(result["path"])
+            last_frame = max(last_frame, clip["end"])
+            item_id = f"clip-{num}-{kind}-{channel}"
+            if _tracks is not None:
+                item_id += f"-{clip_index}"
+            item = ET.SubElement(node, "clipitem", id=item_id)
             _tag(item, "name", path.name)
-            _tag(item, "duration", length)
+            _tag(item, "duration", round(info["duration"] * rate.fps / clip["speed"]))
             _rate(item, rate)
-            for key, frame in (("start", start), ("end", end), ("in", 0), ("out", end - start)):
-                _tag(item, key, frame)
-            _file_element(item, path, info, rate, files)
+            for key in ("start", "end"):
+                _tag(item, key, clip[key])
+            source_in = round(clip["in"] / clip["speed"])
+            _tag(item, "in", source_in)
+            # xmeml counts clipitem in/out on the speed-adjusted clip clock.
+            _tag(item, "out", source_in + clip["end"] - clip["start"])
+            placements.setdefault(num, []).append((item, kind, counts[kind], clip_index, channel))
+        if kind == "audio":
+            _tag(node, "outputchannelindex", 1 + (channel - 1) % 2)
+    for num in sorted(placements, key=lambda n: results[n - 1]["info"]["has_video"]):
+        result = results[num - 1]
+        links = placements[num]
+        for item, kind, _, _, channel in links:
+            _file_element(item, Path(os.path.abspath(result["path"])), result["info"], rate, files)
             source = ET.SubElement(item, "sourcetrack")
             _tag(source, "mediatype", kind)
             _tag(source, "trackindex", channel)
-            links.append((item, kind, index, clip_index))
-        if len(links) > 1:
+            speed = _speed(result, drift_fix)
+            if speed != 1:
+                effect = ET.SubElement(ET.SubElement(item, "filter"), "effect")
+                for key, value in (("name", "Time Remap"), ("effectid", "timeremap"),
+                                   ("effectcategory", "motion"), ("effecttype", "motion"), ("mediatype", kind)):
+                    _tag(effect, key, value)
+                for key, value in (("variablespeed", "0"), ("speed", f"{100 * speed:.10f}"),
+                                   ("reverse", "FALSE"), ("frameblending", "FALSE")):
+                    param = ET.SubElement(effect, "parameter", authoringApp="PremierePro")
+                    _tag(param, "parameterid", key)
+                    _tag(param, "name", key)
+                    if key in ("speed", "variablespeed"):
+                        _tag(param, "valuemin", -100000 if key == "speed" else 0)
+                        _tag(param, "valuemax", 100000 if key == "speed" else 1)
+                    _tag(param, "value", value)
+        if len(links) > 1 and (_tracks is None or not result["info"]["has_video"]):
             for item, *_ in links:
-                for target, kind, index, clip_index in links:
+                for target, kind, index, clip_index, _ in links:
                     link = ET.SubElement(item, "link")
                     _tag(link, "linkclipref", target.get("id"))
                     _tag(link, "mediatype", kind)
@@ -736,8 +1001,6 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
                     _tag(link, "clipindex", clip_index)
                     if kind == "audio":
                         _tag(link, "groupindex", 1)
-    for track, channel in outputs:
-        _tag(track, "outputchannelindex", channel)
     duration.text = str(last_frame)
     ET.indent(root)
     with open(out_path, "wb") as output:
@@ -745,90 +1008,355 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam") -> None:
         ET.ElementTree(root).write(output, encoding="utf-8")
 
 
-if __name__ == "__main__":
-    import sys
+def _tc_frame(value, rate):
+    h, m, s, f = map(int, value.replace(";", ":").split(":"))
+    minutes = 60 * h + m
+    frames = (60 * minutes + s) * rate.timebase + f
+    if ";" in value:
+        frames -= round(rate.timebase / 15) * (minutes - minutes // 10)
+    return frames
 
-    def frame_rate(value):
-        fps = float(value)
-        if not 0 < fps <= 240:
-            raise argparse.ArgumentTypeError("fps must be greater than 0 and at most 240")
-        return fps
 
-    def progress(done, total, message):
-        print(f"[{done}/{total}] {message}", file=sys.stderr, flush=True)
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-o", "--output", type=Path, required=True, metavar="OUT.xml")
-    parser.add_argument("--force", action="store_true", help="overwrite an existing XML file")
-    parser.add_argument("--fps", type=frame_rate)
-    parser.add_argument("inputs", nargs="+", metavar="FILE_OR_DIR", type=Path)
-    args = parser.parse_intermixed_args()
-    groups = {}
-    for entry in args.inputs:
-        if entry.is_dir():
-            for path in sorted(entry.rglob("*")):
-                if path.is_file() and path.suffix.lower() in MEDIA_EXTS:
-                    groups.setdefault(path, str(entry.absolute()))
-        else:
-            groups.setdefault(entry, str(entry.absolute().parent))
-    paths = list(groups)
-    output = args.output
-    if output.suffix.lower() != ".xml" or output.is_dir():
-        parser.error("Output must be a .xml file")
-    try:
-        destination = output.resolve()
-        exists = output.exists()
-        for path in [*args.inputs, *paths]:
-            if path.resolve() == destination or (exists and path.exists() and output.samefile(path)):
-                parser.error("Output is also an input file")
-        if os.path.lexists(output) and not args.force:
-            parser.error("Output already exists (use --force to overwrite)")
-        if not output.parent.is_dir() or (exists and not os.access(output, os.W_OK)):
-            parser.error(f"Output path is not writable: {output}")
-        if not paths:
-            parser.exit(1, "No media found\n")
-        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
-            staged = Path(temp.name)
+def _source_origin(info, seq_rate):
+    if info.get("timecode"):
+        rate = _snap_rate(info["fps"]) if info.get("fps") else seq_rate
         try:
-            results = sync(paths, progress=progress, groups=groups)
-            read_failed = False
-            print("Name\tGroup\tStart (s)\tConfidence\tStatus")
-            for result in results:
-                start, score = result["start"], result["confidence"]
-                group = result["group"]
-                name = os.path.relpath(result["path"], group)
-                if "error" in result:
-                    detail = result["error"].strip() or "Unknown read error"
-                    status = f"error: {detail.splitlines()[-1]}"
-                    print(f"{result['path']}: {status}", file=sys.stderr)
-                    read_failed = True
-                elif start is not None:
-                    status = "synced"
-                elif result["info"].get("has_audio") is False:
-                    status = "no audio track"
-                elif result.get("ambiguous"):
-                    status = "ambiguous"
-                else:
-                    status = "not synced"
-                print(name, group, "-" if start is None else f"{start:.3f}",
-                      "-" if score is None else f"{score:.2f}", status, sep="\t")
-            sys.stdout.flush()
-            if read_failed and all(r["start"] is None for r in results):
-                parser.exit(2, "No synced clips to export\n")
-            fps = args.fps
-            if args.fps is None:
-                rates = Counter(round(r["info"]["fps"], 3) for r in results
-                                if r["start"] is not None and r["info"].get("has_video") and r["info"].get("fps"))
-                fps = rates.most_common(1)[0][0] if rates else DEFAULT_FPS
-            export_xmeml(results, staged, fps)
-            if args.force:
-                staged.replace(output)
-            elif os.name == "nt":
-                staged.rename(output)  # Windows rename refuses an existing destination.
+            return _tc_frame(info["timecode"], rate) / rate.fraction
+        except ValueError:
+            pass
+    return Fraction(info.get("time_reference") or 0, info.get("sample_rate") or 1)
+
+
+def export_fcpxml(results, out_path, fps, seq_name="Synco Multicam", names=None, *, skip=None, drift_fix=True, _tracks=None):
+    results = list(results)
+    tracks = _tracks if _tracks is not None else _export_tracks(results, fps, names, skip, drift_fix)
+    rate = _snap_rate(fps)
+    tick = 1 / rate.fraction
+    root = ET.Element("fcpxml", version="1.10")
+    resources = ET.SubElement(root, "resources")
+    formats, assets = {}, {}
+
+    def format_id(width, height, frame_duration):
+        key = width, height, frame_duration
+        if key not in formats:
+            formats[key] = f"f{len(formats) + 1}"
+            ET.SubElement(resources, "format", id=formats[key], width=str(width), height=str(height),
+                          frameDuration=f"{frame_duration}s")
+        return formats[key]
+
+    seq_format = format_id(*_sequence_size(results), tick)
+    library = ET.SubElement(root, "library")
+    project = ET.SubElement(ET.SubElement(library, "event", name=seq_name), "project", name=seq_name)
+    last = max(c["end"] for t in tracks for c in t["clips"])
+    duration = f"{last * tick}s"
+    seq = ET.SubElement(project, "sequence", format=seq_format, duration=duration, tcStart="0s")
+    gap = ET.SubElement(ET.SubElement(seq, "spine"), "gap", name="Gap", start="0s", duration=duration)
+    lanes = Counter()
+    for track in tracks:
+        kind = track["kind"]
+        lanes[kind] += 1
+        lane = str(lanes[kind] if kind == "video" else -lanes[kind])
+        if not track["clips"]:
+            ET.SubElement(gap, "spine", lane=lane, name=track["name"])
+        for clip in track["clips"]:
+            result = clip["result"]
+            info, path = result["info"], Path(result["path"]).absolute()
+            origin = _source_origin(info, rate)
+            if path not in assets:
+                assets[path] = f"a{len(assets) + 1}"
+                native = _snap_rate(info["fps"]).fraction if info.get("fps") else rate.fraction
+                units = native if info["has_video"] else info.get("sample_rate") or native
+                attributes = {}
+                if info["has_video"]:
+                    attributes.update(hasVideo="1", format=format_id(info.get("width") or 1920,
+                                                                     info.get("height") or 1080, 1 / native))
+                length = Fraction(round(info["duration"] * units), units)
+                asset = ET.SubElement(resources, "asset", id=assets[path], name=path.name,
+                                      start=f"{origin}s", duration=f"{length}s", **attributes)
+                if info["has_audio"]:
+                    asset.attrib.update(hasAudio="1", audioChannels=str(info["channels"] or 1),
+                                        audioSources=str(len(info.get("audio_streams") or [1])),
+                                        audioRate=str(info.get("sample_rate") or 48000))
+                ET.SubElement(asset, "media-rep", kind="original-media", src=path.as_uri())
+            item = ET.SubElement(gap, "asset-clip", ref=assets[path], name=path.name, lane=lane,
+                                 offset=f"{clip['start'] * tick}s", start=f"{origin + clip['in'] * tick}s",
+                                 duration=f"{(clip['end'] - clip['start']) * tick}s", srcEnable=kind)
+            if clip["speed"] != 1:
+                mapping = ET.SubElement(item, "timeMap")
+                source = origin + clip["in"] * tick
+                length = clip["end"] - clip["start"]
+                for frames in (0, length):
+                    elapsed = frames * tick
+                    value = (source + elapsed * Fraction(clip["speed"])).limit_denominator(1000000)
+                    ET.SubElement(mapping, "timept", time=f"{source + elapsed}s", value=f"{value}s", interp="linear")
+            if kind == "video":
+                item.set("videoRole", track["name"])
             else:
-                os.link(staged, output)
-        finally:
-            staged.unlink(missing_ok=True)
-    except (OSError, ValueError) as exc:
-        parser.exit(1, f"{' '.join(str(exc).splitlines())}\n")
-    sys.exit(2 if read_failed else 0)
+                role = "dialogue." + track["name"]
+                item.set("audioRole", role)
+                for ch in range(1, (info["channels"] or 1) + 1):
+                    ET.SubElement(item, "audio-channel-source", srcCh=str(ch), role=role,
+                                  active=str(int(ch == track["channel"])))
+    ET.indent(root)
+    with open(out_path, "wb") as output:
+        output.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n')
+        ET.ElementTree(root).write(output, encoding="utf-8")
+
+
+def _edl_time(frame, base, drop):
+    if drop:
+        minute = base * 60 - drop
+        tens, rest = divmod(frame, 10 * minute + drop)
+        frame += drop * (9 * tens + max(0, (rest - drop) // minute))
+    seconds, frames = divmod(frame, base)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours % 24:02}:{minutes:02}:{seconds:02}{';' if drop else ':'}{frames:02}"
+
+
+def _publish_files(staged, directory, force, *, targets=None):
+    installed = []
+    with tempfile.TemporaryDirectory(dir=staged[0].parent) as backups:
+        try:
+            for index, path in enumerate(staged):
+                target = directory / path.name if targets is None else targets[index]
+                backup = None
+                if force is True or (force and target in force):
+                    if len(staged) > 1 and os.path.lexists(target):
+                        backup = Path(backups) / str(index)
+                        shutil.copy2(target, backup, follow_symlinks=False)
+                    path.replace(target)
+                elif os.name == "nt":
+                    path.rename(target)
+                else:
+                    os.link(path, target)
+                installed.append((path, target, backup))
+        except OSError:
+            for path, target, backup in reversed(installed):
+                if path.exists():
+                    target.unlink()
+                else:
+                    target.replace(path)
+                if backup is not None:
+                    backup.replace(target)
+            raise
+
+
+def _edl_label(name):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "Track"
+
+
+def _existing_edls(output, groups):
+    candidates = Counter()
+    for group, count in Counter(groups.values()).items():
+        label = Path(group).name or group
+        names = [label, f"{label} A1"]
+        if count > 1:
+            for i in range(1, count + 1):
+                names.extend((f"{label} V{i}", f"{label} A1 L{i}"))
+        candidates.update(_edl_label(name).casefold() for name in names)
+    stems = set()
+    for label, count in candidates.items():
+        prefix = f"{output.stem}_{label}".casefold()
+        stems.add(prefix + ".edl")
+        stems.update(f"{prefix}_{i}.edl" for i in range(2, count + 1))
+    return (path for path in output.parent.iterdir() if path.name.casefold() in stems)
+
+
+def _edl_outputs(tracks, out_path):
+    stem = Path(out_path)
+    used = set()
+    for track in tracks:
+        if track["kind"] == "audio" and (track["channel"] != 1 or not track["clips"] or
+                                         track["clips"][0]["result"]["info"]["has_video"]):
+            continue
+        label = _edl_label(track["name"])
+        filename = label
+        number = 1
+        while filename.casefold() in used:
+            number += 1
+            filename = f"{label}_{number}"
+        used.add(filename.casefold())
+        yield track, stem.with_name(f"{stem.stem}_{filename}.edl")
+
+
+def export_edl(results, out_path, fps, seq_name="Synco Multicam", names=None, *, skip=None, drift_fix=True, _tracks=None):
+    tracks = _tracks if _tracks is not None else _export_tracks(results, fps, names, skip, drift_fix)
+    rate = _snap_rate(fps)
+    drop = rate.timebase // 15 if rate.ntsc and rate.timebase in (30, 60) else 0
+    hour = rate.timebase * 3600 - 54 * drop
+    stem = Path(out_path)
+    documents = {}
+    for track, path in _edl_outputs(tracks, stem):
+        title = " ".join(f"{seq_name} - {track['name']}".splitlines())
+        lines = [f"TITLE: {title}", "FCM: " + ("DROP FRAME" if drop else "NON-DROP FRAME"), ""]
+        for i, clip in enumerate(track["clips"], 1):
+            result = clip["result"]
+            source = Path(result["path"]).absolute()
+            reel = re.sub("[^A-Z0-9]", "", source.stem.upper())[:8] or "SOURCE"
+            origin = round(_source_origin(result["info"], rate) * rate.fraction)
+            frames = (origin + clip["in"], origin + clip["out"], hour + clip["start"], hour + clip["end"])
+            times = " ".join(_edl_time(frame, rate.timebase, drop) for frame in frames)
+            kind = "V" if track["kind"] == "video" else ("AA" if (result["info"]["channels"] or 1) >= 2 else "A")
+            lines.append(f"{i:03}  {reel:<8} {kind:<5} C        {times}")
+            if clip["speed"] != 1:
+                lines.append(f"M2   {reel:<8} {clip['speed'] * rate.fps:.8f}  {_edl_time(frames[0], rate.timebase, drop)}")
+            lines.extend([f"* FROM CLIP NAME: {source.name}", f"* SOURCE FILE: {source}", ""])
+        documents[path] = "\n".join(lines) + "\n"
+    if not documents:
+        raise ValueError("No video or recorder channel 1 tracks to export as EDL")
+    with tempfile.TemporaryDirectory(dir=stem.parent) as temp:
+        staged = []
+        for path, document in documents.items():
+            staged.append(Path(temp) / path.name)
+            staged[-1].write_text(document, encoding="utf-8")
+        _publish_files(staged, stem.parent, True)
+    return list(documents)
+
+
+def export_otio(results, out_path, fps, seq_name="Synco Multicam", names=None, *, skip=None, drift_fix=True, _tracks=None):
+    tracks = _tracks if _tracks is not None else _export_tracks(results, fps, names, skip, drift_fix)
+    import opentimelineio as otio
+
+    rate = _snap_rate(fps)
+    def time(frame):
+        return otio.opentime.RationalTime(frame, rate.fps)
+
+    def span(start, length):
+        return otio.opentime.TimeRange(time(start), time(length))
+
+    timeline = otio.schema.Timeline(name=seq_name, global_start_time=time(3600 * rate.timebase))
+    for track in tracks:
+        target = otio.schema.Track(name=track["name"], kind=track["kind"].title())
+        timeline.tracks.append(target)
+        cursor = 0
+        for clip in track["clips"]:
+            result = clip["result"]
+            info, path = result["info"], Path(result["path"]).absolute()
+            if clip["start"] > cursor:
+                target.append(otio.schema.Gap(source_range=span(0, clip["start"] - cursor)))
+            origin = float(_source_origin(info, rate) * rate.fraction)
+            ref = otio.schema.ExternalReference(target_url=path.as_uri(),
+                                               available_range=span(origin, round(info["duration"] * rate.fps)))
+            item = otio.schema.Clip(name=path.name, media_reference=ref,
+                                    source_range=span(origin + clip["in"], clip["end"] - clip["start"]))
+            if clip["speed"] != 1:
+                item.effects.append(otio.schema.LinearTimeWarp(time_scalar=clip["speed"]))
+            item.metadata["synco"] = dict(group=track["group"], component=result.get("component"),
+                                          confidence=result.get("confidence"), channel=track["channel"])
+            target.append(item)
+            cursor = clip["end"]
+    otio.adapters.write_to_file(timeline, str(out_path), adapter_name="otio_json")
+
+
+def _aaf_master(file, path, info, rate, probe_path=None):
+    from aaf2.ama import FormatInfo, create_network_locator
+
+    source = file.create.SourceMob(path.name)
+    descriptor = None
+    physical = Path(probe_path) if probe_path else path
+    if physical.is_file() and path.suffix.lower() in (".wav", ".aif", ".aiff", ".mov", ".mp4", ".m4a"):
+        metadata = json.loads(_run([FFPROBE, "-v", "error", "-of", "json", "-show_format", "-show_streams", physical]))
+        streams = [s for s in metadata["streams"] if not s.get("disposition", {}).get("attached_pic")]
+        metadata["streams"] = streams
+        for s in streams:
+            if s["codec_type"] == "audio":
+                s.setdefault("duration_ts", round(info["duration"] * int(s["sample_rate"])))
+                s.setdefault("bit_rate", 0)
+            elif s["codec_type"] == "video":
+                s.setdefault("nb_frames", round(info["duration"] * (info.get("fps") or rate.fps)))
+                source.comments["Video"] = s["codec_name"]
+        try:
+            descriptor = FormatInfo(metadata).create_descriptor(file, str(physical))
+            if descriptor is not None and physical != path:
+                for desc in [descriptor, *descriptor.get("FileDescriptors", [])]:
+                    for locator in desc["Locator"]:
+                        locator["URLString"].value = path.as_uri()
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            # Some containers lack the codec fields required for an AMA file descriptor.
+            pass
+    if descriptor is None:
+        descriptor = file.create.ImportDescriptor()
+        descriptor["Locator"].append(create_network_locator(file, str(path)))
+    source.descriptor = descriptor
+    master = file.create.MasterMob(path.name)
+    file.content.mobs.append(source)
+    file.content.mobs.append(master)
+    kinds = [("picture", 0, _snap_rate(info.get("fps") or rate.fps).fraction)] if info["has_video"] else []
+    if info["has_audio"]:
+        kinds.extend(("sound", ch, info.get("sample_rate") or 48000) for ch in range(1, (info["channels"] or 1) + 1))
+    slots = {}
+    for kind, channel, native in kinds:
+        length = round(info["duration"] * native)
+        src_slot = source.create_timeline_slot(str(native))
+        src_slot.segment = file.create.SourceClip(media_kind=kind, length=length)
+        slot = master.create_timeline_slot(str(native))
+        slot.segment = source.create_source_clip(src_slot.slot_id, length=length)
+        src_slot["PhysicalTrackNumber"].value = slot["PhysicalTrackNumber"].value = channel or 1
+        slots[channel] = slot
+    if info.get("timecode") or info.get("time_reference") is not None:
+        clock = _snap_rate(info.get("fps") or rate.fps)
+        tc = file.create.Timecode(clock.timebase, ";" in (info.get("timecode") or ""),
+                                  round(info["duration"] * clock.fps))
+        tc.start = round(_source_origin(info, clock) * clock.fraction)
+        source.create_timeline_slot(str(clock.fraction)).segment = tc
+    return master, slots
+
+
+def export_aaf(results, out_path, fps, seq_name="Synco Multicam", names=None, *, skip=None, drift_fix=True, _tracks=None):
+    tracks = _tracks if _tracks is not None else _export_tracks(results, fps, names, skip, False)
+    import aaf2
+
+    rate = _snap_rate(fps)
+    with aaf2.open(str(out_path), "w") as file:
+        comp = file.create.CompositionMob(seq_name)
+        comp.usage = "Usage_TopLevel"
+        file.content.mobs.append(comp)
+        masters = {}
+        for track in tracks:
+            kind = "picture" if track["kind"] == "video" else "sound"
+            slot = comp.create_empty_sequence_slot(str(rate.fraction), media_kind=kind)
+            slot.name = track["name"]
+            seq, cursor = slot.segment, 0
+            for clip in track["clips"]:
+                result = clip["result"]
+                path = Path(result["path"]).absolute()
+                if path not in masters:
+                    masters[path] = _aaf_master(file, path, result["info"], rate, result.get("_probe_path"))
+                master, slots = masters[path]
+                src_slot = slots[track["channel"]]
+                if clip["start"] > cursor:
+                    seq.components.append(file.create.Filler(kind, clip["start"] - cursor))
+                start = round(clip["in"] * src_slot.edit_rate / rate.fraction)
+                item = master.create_source_clip(src_slot.slot_id, start=start)
+                item.length = clip["end"] - clip["start"]
+                seq.components.append(item)
+                cursor = clip["end"]
+            seq.length = cursor
+
+
+EXPORTERS = {
+    "FCP7 XML (Premiere, Resolve)": (".xml", export_xmeml),
+    "FCPXML (Final Cut, Resolve)": (".fcpxml", export_fcpxml),
+    "EDL (CMX3600)": (".edl", export_edl),
+    "OpenTimelineIO": (".otio", export_otio),
+    "AAF (Avid, Premiere)": (".aaf", export_aaf),
+}
+
+
+def export_cut(results, cut, out_path, fps, fmt, *, names=None, skip=None, drift_fix=True):
+    registry = {ext[1:]: fn for ext, fn in EXPORTERS.values()}
+    exporter = registry[fmt.lower().lstrip(".")] if fmt not in EXPORTERS else EXPORTERS[fmt][1]
+    if not cut:
+        raise ValueError("No camera coverage for rough cut")
+    tracks = [dict(id="rough-cut", kind="video", group="Rough Cut", lane=0, channel=0,
+                   name="Rough Cut", clips=cut)]
+    tracks.extend(t for t in _export_tracks(results, fps, names, skip, drift_fix and exporter is not export_aaf)
+                  if t["kind"] == "audio" and t["clips"] and not t["clips"][0]["result"]["info"]["has_video"])
+    return exporter(results, out_path, fps, "Rough Cut", drift_fix=drift_fix, _tracks=tracks)
+
+
+if __name__ == "__main__":
+    sys.modules["synco_core"] = sys.modules[__name__]
+    from synco_tools import main
+    sys.exit(main())

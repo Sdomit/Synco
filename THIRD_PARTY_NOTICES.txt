@@ -1,0 +1,15 @@
+Synco for Windows
+
+FFmpeg and FFprobe 9.0.2 from Gyan's full Windows build are separate executables
+distributed under the GNU General Public License version 3 (GPLv3).
+FFmpeg source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Source revision for these binaries: https://github.com/FFmpeg/FFmpeg/commit/946fcce07b
+Build, library list and corresponding source revision: https://www.gyan.dev/ffmpeg/builds/
+
+PySide6 and Qt are used under the GNU Lesser General Public License version 3
+(LGPLv3). Synco dynamically links to the Qt DLLs and PySide6 bindings supplied
+in the application folder. Source and licensing: https://www.qt.io/licensing/open-source-lgpl-obligations
+
+NumPy uses the BSD 3-Clause license. https://numpy.org/doc/stable/license.html
+OpenTimelineIO uses the Apache License 2.0. https://github.com/AcademySoftwareFoundation/OpenTimelineIO
+pyaaf2 uses the MIT license. https://github.com/markreidvfx/pyaaf2

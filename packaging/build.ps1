@@ -1,0 +1,24 @@
+param([string]$Python = 'python')
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+try {
+    $version = & $Python -c 'import sys, synco_core; assert sys.version_info[:2] == (3,11) and sys.maxsize > 2**32; print(synco_core.__version__)'
+    if ($LASTEXITCODE) { throw 'Build requires 64-bit Python 3.11 and the Synco requirements.' }
+    & $Python -m PyInstaller --clean --noconfirm --distpath dist --workpath build packaging/synco.spec
+    if ($LASTEXITCODE) { throw 'PyInstaller build failed.' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $folder = Join-Path $root 'dist/Synco'
+    $zip = Join-Path $root "dist/Synco-$version-win64.zip"
+    $staged = Join-Path $root ("dist/" + [guid]::NewGuid() + ".zip")
+    try {
+        [IO.Compression.ZipFile]::CreateFromDirectory($folder, $staged, 'Optimal', $true)
+        Move-Item -LiteralPath $staged -Destination $zip -Force
+    } finally {
+        if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
+    }
+    $bytes = (Get-ChildItem -LiteralPath $folder -File -Recurse | Measure-Object Length -Sum).Sum
+    Write-Host ("Synco folder {0:N1} MiB. Archive {1}" -f ($bytes / 1MB), $zip)
+} finally {
+    Pop-Location
+}
