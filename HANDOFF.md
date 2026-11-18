@@ -1,5 +1,5 @@
 # Handoff — Synco: audio-waveform multicam sync tool (PluralEyes/Syncaila style)
-20261118-160732 · folder synco · not a git repo
+20261118-160732 · repo synco · branch master (initial commit 105fa9e, no remote)
 
 ## Goal
 Desktop app + CLI that syncs multicam clips to a Zoom recorder by audio and exports FCP7 xmeml for Premiere Pro / DaVinci Resolve.
@@ -26,7 +26,7 @@ Export a real shoot (2 camera folders + Zoom WAV) via the GUI, import into Premi
 - load_audio scores channels on the first 600 s, then decodes one channel (pan filter); a channel silent for 10 min while another has signal can be missed.
 - ffmpeg 9.0.2 is installed per user (winget Gyan.FFmpeg) but not on the bash PATH; prepend `$LOCALAPPDATA/Microsoft/WinGet/Packages/Gyan.FFmpeg_.../ffmpeg-9.0.2-full_build/bin`.
 - Coding goes through Codex (`codex exec ... -m gpt-6.2-astra` for logic, `gpt-6.2-sol` for small fixes); Claude reviews the diff and runs the tests.
-- Not a git repo: snapshots of each batch were in the session scratchpad (temporary).
+- Git history starts at 105fa9e; earlier batch snapshots lived only in a temporary session folder.
 
 ## Resume
 - Verify: `python test_synco.py` (expect ALL OK, ~100-145 s) and `python synco_app.py`.
