@@ -196,8 +196,8 @@ class Timeline(ttk.Frame):
             end = start + duration
             component = result.get("component")
             if component is not None:
-                first, last = components.get(component, (start, end))
-                components[component] = min(first, start), max(last, end)
+                first, last, _ = components.get(component, (start, end, False))
+                components[component] = min(first, start), max(last, end), result.get("clock", False)
             color = "#2f6fde"
             if result.get("reference"):
                 color = "#1b3f8f"
@@ -209,7 +209,7 @@ class Timeline(ttk.Frame):
         self.mixed_groups = {group for group, video in lanes if video and (group, False) in lanes}
         for _, clips in sorted(lanes.items(), key=lambda item: item[0][1]):
             self.groups.append((self.folder_label(clips[0][0]), sorted(clips, key=lambda bar: bar[1])))
-        self.components = sorted((start, end, n) for n, (start, end) in components.items())
+        self.components = sorted((start, end, n, clock) for n, (start, end, clock) in components.items())
         height = self.row_height
         self.ruler.configure(height=height * (1 + (len(components) > 1)))
         self.pack(side="bottom", fill="x", before=self.table)
@@ -298,8 +298,8 @@ class Timeline(ttk.Frame):
         if len(self.components) > 1:
             previous = None
             label_end = 0
-            for start, end, number in self.components:
-                label = f"group {number + 1}"
+            for start, end, number, clock in self.components:
+                label = f"group {number + 1}" + (" (clock)" if clock else "")
                 label_width = self.font.measure(label)
                 left = min(x(start), width - label_width - pad)
                 if left >= label_end:
@@ -848,7 +848,17 @@ class SyncoApp:
         groups = {r["component"] for r in results if r.get("component") is not None}
         status = f"Synced {count} of {len(results)} clips"
         if len(groups) > 1:
-            status += f" in {len(groups)} separate groups (groups are laid end to end, not in sync with each other)"
+            chained = {r["component"] for r in results if "clock" in r}
+            chains = len({r["component"] for r in results if r.get("clock") is False})
+            if not chained:
+                status += f" in {len(groups)} separate groups (groups are laid end to end, not in sync with each other)"
+            elif chained == groups:
+                status += f" in {len(groups)} groups placed by the recorder clock (real time gaps)"
+            else:
+                status += (f" in {len(groups)} groups: {len(chained)} placed by the recorder clock (real time gaps), "
+                           f"{len(groups - chained)} laid end to end (not in sync)")
+            if chains > 1:
+                status += f". The {chains} recorder blocks are laid end to end."
         else:
             status += "."
         if not count:

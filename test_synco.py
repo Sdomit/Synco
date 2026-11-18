@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from synco_app import SyncoApp, make_logo
-from synco_core import (FFMPEG, _pathurl, _snap_rate, export_xmeml, find_offset,
+from synco_core import (FFMPEG, _pathurl, _place_components, _snap_rate, export_xmeml, find_offset,
                         load_audio, probe, require_ffmpeg, sync)
 
 
@@ -233,6 +233,66 @@ def test_components():
         assert repeat["start"] is None and repeat["ambiguous"], repeat
 
 
+def test_recorder_clock_placement():
+    sr = 48000
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        zoom, camera, other = (root / name for name in ("zoom", "camera", "other"))
+        for folder in (zoom, camera, other):
+            folder.mkdir()
+        source = root / "source.wav"
+
+        def make(*args):
+            subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", *args], check=True)
+
+        make("-f", "lavfi", "-i", f"anoisesrc=r={sr}:d=40:seed=217",
+             "-af", "highpass=f=150,lowpass=f=3200,tremolo=f=3.7:d=0.9,tremolo=f=0.7:d=0.9", source)
+        cams = []
+        for start in (2, 28):
+            path = camera / f"camera{start}.mov"
+            make("-f", "lavfi", "-i", "color=size=64x48:rate=25", "-ss", str(start), "-i", source,
+                 "-t", "10", "-c:v", "mpeg4", "-c:a", "pcm_s16le", path)
+            cams.append(path)
+
+        def check(times, folder, separation, clock):
+            recordings = []
+            for n, (parent, tod) in enumerate(zip((zoom, folder), times)):
+                path = parent / f"ZOOM{n + 1:04}.WAV"
+                make("-ss", str(n * 25), "-i", source, "-t", "15", "-write_bext", "1",
+                     "-metadata", f"time_reference={tod * sr}", path)
+                os.utime(path, (100000 + n, 100000 + n))
+                recordings.append(path)
+            second, b, first, a = sync([recordings[1], cams[1], recordings[0], cams[0]])
+            assert first["component"] == a["component"] == 0
+            assert second["component"] == b["component"] == 1
+            assert not first.get("clock") and not a.get("clock")
+            assert second.get("clock", False) == b.get("clock", False) == clock
+            for result, expected in ((first, 0), (a, 2), (second, separation), (b, separation + 3)):
+                assert abs(result["start"] - expected) < 1 / 25, result
+
+        check((36000, 36025), zoom, 25, True)
+        check((36000, 36025), other, 25, False)
+        check((86390, 5), zoom, 15, True)
+        check((36000, 36010), zoom, 25, False)
+
+
+def test_recorder_blocks():
+    results, components = [], []
+    for number, (group, tod, offset) in enumerate((
+            ("solo", None, 0), ("late", 600, 0), ("early", 135, 5),
+            ("late", 625, 3), ("early", 100, 0))):
+        camera, recorder = len(results), len(results) + 1
+        results.append(dict(group="camera", info=dict(has_video=True, duration=20)))
+        results.append(dict(path=f"{number}.wav", group=group, info=dict(
+            has_video=False, duration=12, sample_rate=48000,
+            time_reference=None if tod is None else tod * 48000)))
+        components.append((number, camera, {camera: 0, recorder: offset}))
+    with patch("synco_core._mtime", return_value=0):
+        _place_components(components, results)
+    assert [r["start"] for r in results[::2]] == [112, 60, 30, 82, 0]
+    assert [r.get("clock") for r in results[1::2]] == [None, False, True, True, False]
+
+
 def test_batch():
     sr = 8000
     reference = speech(np.random.default_rng(83), 24, sr)
@@ -398,6 +458,10 @@ def test_gui_feedback():
                 elif i == 7:
                     result["ambiguous"] = True
                 results.append(result)
+            mixed = [dict(r, clock=r["component"] == 1) if i < 4 else r for i, r in enumerate(results)]
+            mixed[4] = dict(mixed[4], component=2)
+            app.sync_finished(mixed)
+            assert "2 placed by the recorder clock (real time gaps), 1 laid end to end" in app.status.get()
             app.sync_finished(results)
             assert app.status.get() == ("Synced 5 of 17 clips in 2 separate groups "
                                         "(groups are laid end to end, not in sync with each other)")
@@ -629,8 +693,12 @@ def test_gui_timeline():
         keys.clear()
         clip("Camera", "first.mov", 13, 10, 0)
         clip("Camera", "next.mov", 27, 30, 1)
+        results[0]["clock"], results[1]["clock"] = False, True
         app.sync_finished(results)
         root.update()
+        assert "2 groups placed by the recorder clock" in app.status.get()
+        assert "group 2 (clock)" in [timeline.ruler.itemcget(i, "text") for i in timeline.ruler.find_all()
+                                     if timeline.ruler.type(i) == "text"]
         assert labels() == ["Camera"] and (timeline.origin, timeline.duration) == (13, 44)
         before = [canvas.coords(timeline.bars[k])[::2] for k in keys]
         clip("Camera", "broken.mov", None, 60)
@@ -1099,6 +1167,8 @@ if __name__ == "__main__":
     test_media()
     test_drift()
     test_components()
+    test_recorder_clock_placement()
+    test_recorder_blocks()
     test_batch()
     test_single_camera()
     test_track_layout()

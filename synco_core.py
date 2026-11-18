@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from bisect import bisect_left
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path, PureWindowsPath
@@ -379,6 +380,76 @@ def find_offset(a, b, sr):
     return offset * rate / sr, score
 
 
+def _mtime(path):
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return 0
+
+
+def _recorder_chain(entries, durations):
+    chain = []
+    previous, day = 0, 0
+    for _, number, tod, local_start in sorted(entries):
+        if previous - tod > 3600:
+            day += 86400
+        previous = tod
+        origin = day + tod - local_start
+        pos = bisect_left(chain, (origin, number))
+        if pos:
+            start, earlier = chain[pos - 1]
+            if start + durations[earlier] - origin > 1:
+                continue
+        if pos < len(chain) and origin + durations[number] - chain[pos][0] > 1:
+            continue
+        chain.insert(pos, (origin, number))
+    return chain
+
+
+def _place_components(components, results):
+    components.sort()
+    durations, recorders = [], {}
+    for number, (_, seed, starts) in enumerate(components):
+        results[seed]["reference"] = True
+        first = min(starts.values())
+        clocked = []
+        for i, start in starts.items():
+            result = results[i]
+            result.update(start=start - first, component=number)
+            info = result["info"]
+            if not info["has_video"] and info.get("time_reference") is not None and info.get("sample_rate"):
+                clocked.append(i)
+        durations.append(max(results[i]["start"] + results[i]["info"]["duration"] for i in starts))
+        if clocked:
+            i = max(clocked, key=lambda i: (i == seed, results[i]["info"]["duration"], -i))
+            result = results[i]
+            info = result["info"]
+            tod = info["time_reference"] / info["sample_rate"]
+            recorders.setdefault(result["group"], []).append(
+                (_mtime(result["path"]), number, tod, result["start"]))
+
+    blocks, chained = [], set()
+    for entries in recorders.values():
+        chain = _recorder_chain(entries, durations)
+        if len(chain) > 1:
+            blocks.append(chain)
+            chained.update(number for _, number in chain)
+
+    blocks.sort()
+    blocks.extend([(0, n)] for n in range(len(components)) if n not in chained)
+    cursor = 0.0
+    for block in blocks:
+        anchor, first = block[0]
+        block_start = cursor
+        for origin, number in block:
+            start = block_start + (origin - anchor)
+            for i in components[number][2]:
+                results[i]["start"] += start
+                if len(block) > 1:
+                    results[i]["clock"] = number != first
+            cursor = max(cursor, start + durations[number] + 10.0)
+
+
 def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None) -> list[dict]:
     paths = list(paths)
     group_keys = {Path(p): str(key) for p, key in (groups or {}).items()}
@@ -412,11 +483,7 @@ def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None)
 
     def recording_order(i):
         path = Path(paths[i])
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            mtime = 0
-        return mtime - results[i]["info"]["duration"], path.name.casefold(), i
+        return _mtime(path) - results[i]["info"]["duration"], path.name.casefold(), i
 
     order = {i: recording_order(i) for i in audio}
     # ponytail: sparse frontiers can still be quadratic; an unmatched pair needs one full FFT
@@ -460,13 +527,7 @@ def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None)
         if len(starts) > 1:
             components.append((order[seed], seed, starts))
 
-    cursor = 0.0
-    for component, (_, seed, starts) in enumerate(sorted(components)):
-        results[seed]["reference"] = True
-        shift = cursor - min(starts.values())
-        for i, start in starts.items():
-            results[i].update(start=start + shift, component=component)
-        cursor = max(results[i]["start"] + results[i]["info"]["duration"] for i in starts) + 10.0
+    _place_components(components, results)
     for i in ambiguous:
         if results[i]["start"] is None:
             results[i]["ambiguous"] = True
