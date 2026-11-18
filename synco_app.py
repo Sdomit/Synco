@@ -9,6 +9,7 @@ import tkinter as tk
 import xml.etree.ElementTree as ET
 from collections import Counter
 from ctypes import wintypes
+from math import ceil, floor, isqrt
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
@@ -43,6 +44,321 @@ def timecode(seconds, milliseconds=False):
     return f"{clock}.{fraction:03d}" if milliseconds else clock
 
 
+def make_logo(root, size):
+    image = tk.PhotoImage(master=root, width=size, height=size)
+    radius = max(1, size // 5)
+    for y in range(size):
+        dy = max(0, radius - 1 - min(y, size - 1 - y))
+        inset = radius - isqrt(radius * radius - dy * dy)
+        image.put("#16233f", to=(inset, y, size - inset, y + 1))
+    half = min(5, 2 + size // 16)
+    n = 2 * half
+    span = size - 2 * (size // 8)
+    pitch = span // n
+    width = max(1, pitch * 2 // 3)
+    margin = (size - (n - 1) * pitch - width) // 2
+    pattern = (2, 5, 3, 4, 2)
+    for i in range(n):
+        x = margin + i * pitch
+        height = max(1, pattern[min(i, n - 1 - i)] * size // 20)
+        top = (size * 2 // 3 - height) // 2
+        for y, color in ((top, "#4f8dff"), (size - top - height, "#ffb020")):
+            image.put(color, to=(x, y, x + width, y + height))
+    return image
+
+
+def ruler_step(interval):
+    unit = 1
+    while True:
+        for multiple in (1, 2, 5, 10, 15, 30):
+            if unit * multiple >= interval:
+                return unit * multiple
+        unit *= 60
+
+
+class Timeline(ttk.Frame):
+    def __init__(self, table, app):
+        super().__init__(table.master)
+        self.table = table
+        self.app = app
+        self.px = app.pixels
+        self.font = tkfont.Font(root=self, font=("Segoe UI", 9))
+        self.row_height = self.font.metrics("linespace") + self.px(8)
+        self.gutter = self.px(128)
+        self.base_min = app.root.minsize()
+        self.pending = self.hovered = None
+        self.bars = {}
+        self.groups = []
+        self.lanes = []
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        style = dict(background="#ffffff", highlightthickness=0, width=1, height=1)
+        self.ruler = tk.Canvas(self, **style)
+        self.canvas = tk.Canvas(self, **style)
+        self.ruler.grid(row=0, column=0, sticky="ew")
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.columnconfigure(1, minsize=self.scroll.winfo_reqwidth())
+        self.canvas.configure(yscrollcommand=self.scroll.set, yscrollincrement=self.row_height)
+        self.master.bind("<Configure>", self.fit_height)
+        self.canvas.bind("<Configure>", self.resize)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.canvas.bind(sequence, self.wheel)
+        self.canvas.tag_bind("clip", "<Button-1>", self.click)
+        self.canvas.tag_bind("clip", "<Enter>", self.enter)
+        self.canvas.tag_bind("clip", "<Leave>", self.leave)
+        self.canvas.bind("<Destroy>", self.cancel_redraw)
+
+    def resize(self, event):
+        if self.pending is None:
+            self.pending = self.after_idle(self.draw)
+
+    def cancel_redraw(self, event=None):
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+            self.pending = None
+
+    def fit_height(self, event=None):
+        if self.lanes:
+            height = self.row_height
+            table = self.table.winfo_reqheight()
+            ruler = self.ruler.winfo_reqheight()
+            available = self.master.winfo_height() - ruler - table
+            rows = max(1, min(6, len(self.lanes), available // height))
+            self.canvas.configure(height=rows * height)
+            if self.master.winfo_ismapped():
+                root = self.app.root
+                rowheight = int(ttk.Style(self).lookup("Treeview", "rowheight"))
+                chrome = root.winfo_height() - self.master.winfo_height()
+                minimum = max(self.base_min[1], chrome + ruler + height + table - rowheight)
+                if root.minsize()[1] != minimum:
+                    root.minsize(self.base_min[0], minimum)
+
+    def wheel(self, event):
+        if self.scroll.winfo_ismapped():
+            if event.num in (4, 5):
+                units = -1 if event.num == 4 else 1
+            else:
+                units = -int(event.delta / 120) or (event.delta < 0) - (event.delta > 0)
+            self.canvas.yview_scroll(units, "units")
+            return "break"
+
+    def lane_label(self, label):
+        limit = self.gutter - self.px(8)
+        if self.font.measure(label) <= limit:
+            return label
+
+        def shorten(count):
+            return label[:(count + 1) // 2] + "…" + label[len(label) - count // 2:]
+
+        low, high = 0, len(label)
+        while high - low > 1:
+            mid = (low + high) // 2
+            if self.font.measure(shorten(mid)) <= limit:
+                low = mid
+            else:
+                high = mid
+        return shorten(low)
+
+    def folder_label(self, key):
+        info = self.app.clips[key]
+        label = self.app.tree.set(key, "Folder")
+        if info["group"] in self.mixed_groups:
+            label += " (video)" if info.get("has_video") else " (audio)"
+        return label
+
+    def refresh(self):
+        self.cancel_redraw()
+        self.leave()
+        self.bars.clear()
+        self.groups.clear()
+        self.lanes.clear()
+        self.canvas.delete("all")
+        results = self.app.results or ()
+        if not any(r["start"] is not None for r in results):
+            self.pack_forget()
+            self.app.root.minsize(*self.base_min)
+            return
+        lanes, components = {}, {}
+        self.unsynced, self.chips = [], []
+        for result in results:
+            key = os.path.normcase(os.path.abspath(result["path"]))
+            info = self.app.clips[key]
+            lane = (result["group"], bool(info.get("has_video")))
+            duration = info.get("duration") or 0
+            start = result["start"]
+            if start is None:
+                if duration > 0 and not (result.get("error") or info.get("error")):
+                    self.unsynced.append((key, duration))
+                else:
+                    self.chips.append(key)
+                continue
+            end = start + duration
+            component = result.get("component")
+            if component is not None:
+                first, last = components.get(component, (start, end))
+                components[component] = min(first, start), max(last, end)
+            color = "#2f6fde"
+            if result.get("reference"):
+                color = "#1b3f8f"
+            elif self.app.tree.tag_has("weak", key):
+                color = "#d9a300"
+            lanes.setdefault(lane, []).append((key, start, end, color))
+        self.origin = min(start for clips in lanes.values() for _, start, _, _ in clips)
+        self.duration = max(end for clips in lanes.values() for _, _, end, _ in clips) - self.origin
+        self.mixed_groups = {group for group, video in lanes if video and (group, False) in lanes}
+        for _, clips in sorted(lanes.items(), key=lambda item: item[0][1]):
+            self.groups.append((self.folder_label(clips[0][0]), sorted(clips, key=lambda bar: bar[1])))
+        self.components = sorted((start, end, n) for n, (start, end) in components.items())
+        height = self.row_height
+        self.ruler.configure(height=height * (1 + (len(components) > 1)))
+        self.pack(side="bottom", fill="x", before=self.table)
+        self.draw()
+
+    def positioned_rows(self, x):
+        for label, clips in self.groups:
+            tracks = []
+            for key, start, end, color in clips:
+                left = round(x(start))
+                right = max(left + 2, round(x(end)))
+                for track in tracks:
+                    last_end, _, last_left, last_right, _ = track[-1]
+                    if last_end < start + 1 and last_left < left and last_right < right:
+                        break
+                else:
+                    track = []
+                    tracks.append(track)
+                track.append((end, key, left, right, color))
+            for i, track in enumerate(tracks):
+                yield label if i == 0 else "", [bar[1:] for bar in track]
+
+    def unsynced_rows(self, span, scale):
+        chip = self.px(10)
+        bars = []
+        cursor = 0
+        for offset in range(0, len(self.unsynced), span):
+            if bars:
+                yield bars
+            clips = self.unsynced[offset:offset + span]
+            space = span - len(self.chips) * chip
+            if space < len(clips):
+                space = span
+            own_scale = min(scale, space / sum(duration for _, duration in clips))
+            bars, cursor, elapsed = [], 0, 0
+            for i, (key, duration) in enumerate(clips, 1):
+                elapsed += duration
+                right = max(cursor + 1, min(elapsed * own_scale, space - (len(clips) - i)))
+                bars.append((key, self.gutter + cursor, self.gutter + right, "#b8b8b8"))
+                cursor = right
+        for key in self.chips:
+            if cursor + chip > span:
+                yield bars
+                bars, cursor = [], 0
+            bars.append((key, self.gutter + cursor, self.gutter + cursor + chip, "#b00020"))
+            cursor += chip
+        if bars:
+            yield bars
+
+    def draw(self):
+        self.pending = None
+        if not self.groups:
+            return
+        c = self.canvas
+        width, pad = c.winfo_width(), self.px(4)
+        span = width - self.gutter - pad
+        if span < self.px(10):
+            return
+        scale = span / max(self.duration, 0.001)
+
+        def x(seconds):
+            return self.gutter + (seconds - self.origin) * scale
+
+        self.lanes = list(self.positioned_rows(x))
+        self.lanes.extend(("Not synced" if i == 0 else "", bars)
+                          for i, bars in enumerate(self.unsynced_rows(span, scale)))
+        height = self.row_height
+        c.configure(scrollregion=(0, 0, 0, height * len(self.lanes)))
+        self.fit_height()
+        if c.winfo_height() < len(self.lanes) * height:
+            self.scroll.place(in_=c, relx=1, relheight=1)
+        else:
+            self.scroll.place_forget()
+        self.leave()
+        self.bars.clear()
+        c.delete("all")
+        ruler = self.ruler
+        ruler.delete("all")
+        step = ruler_step(self.px(80) / scale)
+        for t in range(ceil(self.origin / step) * step, floor(self.origin + self.duration) + 1, step):
+            clock = timecode(abs(t))
+            label = ("-" if t < 0 else "") + (clock if abs(t) >= 3600 else clock[2:])
+            ruler.create_line(x(t), height - pad, x(t), height, fill="#727984")
+            if x(t) + self.font.measure(label) + pad <= width:
+                ruler.create_text(x(t), 0, text=label, anchor="nw", font=self.font)
+        if len(self.components) > 1:
+            previous = None
+            label_end = 0
+            for start, end, number in self.components:
+                label = f"group {number + 1}"
+                label_width = self.font.measure(label)
+                left = min(x(start), width - label_width - pad)
+                if left >= label_end:
+                    ruler.create_text(left, height, text=label, anchor="nw", font=self.font)
+                    label_end = left + label_width + pad
+                if previous is not None:
+                    middle = x((previous + start) / 2)
+                    c.create_line(middle, 0, middle, height * len(self.lanes),
+                                  dash=(3, 3), fill="#727984", tags="separator")
+                previous = end
+        for row, (label, clips) in enumerate(self.lanes):
+            top = row * height
+            if label:
+                c.create_text(pad, top + height / 2, text=self.lane_label(label), anchor="w",
+                              font=self.font, tags="lane")
+            for key, left, right, color in clips:
+                self.bars[key] = c.create_rectangle(
+                    left, top + 1, right, top + height - 2, fill=color,
+                    outline="", width=0, tags=("clip", key, "bar"))
+                name = self.app.tree.set(key, "Name")
+                if self.font.measure(name) + 2 * pad <= right - left:
+                    c.create_text(left + pad, top + height / 2, text=name, fill="white",
+                                  anchor="w", font=self.font, tags=("clip", key))
+        self.select(self.app.tree.selection())
+
+    def select(self, selection):
+        self.canvas.itemconfigure("bar", outline="", width=0)
+        for key in selection:
+            if key in self.bars:
+                self.canvas.itemconfigure(self.bars[key], outline="#ff7a00", width=2)
+                if len(selection) == 1:
+                    top = self.canvas.coords(self.bars[key])[1] - 1
+                    first = self.canvas.canvasy(0)
+                    visible = self.canvas.winfo_height()
+                    target = min(top, max(first, top + self.row_height - visible))
+                    if first != target:
+                        self.canvas.yview_moveto(target / (self.row_height * len(self.lanes)))
+
+    def click(self, event):
+        key = self.canvas.gettags("current")[1]
+        tree = self.app.tree
+        tree.selection_set(key)
+        tree.see(key)
+        tree.focus(key)
+        tree.focus_set()
+
+    def enter(self, event):
+        self.hovered = key = self.canvas.gettags("current")[1]
+        tree = self.app.tree
+        start = tree.set(key, "Start") or "Not synced"
+        self.app.detail.set(f"{tree.set(key, 'Name')}  |  {self.folder_label(key)}  |  "
+                            f"{start}  |  {tree.set(key, 'Status')}")
+
+    def leave(self, event=None):
+        if self.hovered is not None:
+            self.hovered = None
+            self.app.show_selected_path()
+
+
 class SyncoApp:
     def __init__(self, root):
         self.root = root
@@ -63,6 +379,8 @@ class SyncoApp:
         px = self.pixels
 
         root.title("Synco")
+        self.logos = {size: make_logo(root, size) for size in (64, 48, 32, 16)}
+        root.iconphoto(True, *self.logos.values())
         root.geometry(f"{px(960)}x{px(550)}")
         root.minsize(px(720), px(380))
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -84,8 +402,15 @@ class SyncoApp:
         self.remove_button = self.button(toolbar, "Remove Selected", self.remove_selected)
         self.clear_button = self.button(toolbar, "Clear", self.clear)
         self.cancel_button = self.button(toolbar, "Cancel", self.cancel_event.set)
+        buttons_width = sum(b.winfo_reqwidth() + px(6) for b in toolbar.winfo_children())
+        logo = self.logos[min(self.logos, key=lambda size: abs(size - px(24)))]
+        brand = ttk.Label(toolbar, text="Synco", image=logo, compound="left", font=("Segoe UI", 13, "bold"))
+        brand.pack(side="right")
+        full_width = buttons_width + brand.winfo_reqwidth()
+        toolbar.bind("<Configure>", lambda e: brand.configure(text="Synco" if e.width >= full_width else ""))
 
-        table = ttk.Frame(panel)
+        workspace = ttk.Frame(panel)
+        table = ttk.Frame(workspace)
         table.rowconfigure(0, weight=1)
         table.columnconfigure(0, weight=1)
         columns = ("Name", "Folder", "Type", "Duration", "Start", "Confidence", "Group", "Status")
@@ -129,7 +454,9 @@ class SyncoApp:
         options.pack(side="bottom", fill="x", pady=px(12))
         detail_label = ttk.Label(panel, textvariable=self.detail)
         detail_label.pack(side="bottom", fill="x")
+        workspace.pack(fill="both", expand=True)
         table.pack(fill="both", expand=True)
+        self.timeline = Timeline(table, self)
 
         def wrap_labels(event):
             width = max(1, event.width - px(32))
@@ -149,9 +476,14 @@ class SyncoApp:
         self.tree.selection_set(self.tree.get_children())
         return "break"
 
-    def selection_changed(self, event):
+    def show_selected_path(self):
         selection = self.tree.selection()
         self.detail.set(self.clips[selection[0]]["path"] if selection else "")
+
+    def selection_changed(self, event):
+        if self.timeline.hovered is None:
+            self.show_selected_path()
+        self.timeline.select(self.tree.selection())
         self.update_controls()
 
     def enable_drops(self, event):
@@ -440,6 +772,7 @@ class SyncoApp:
     def invalidate_sync(self):
         if self.results is not None:
             self.results = None
+            self.timeline.refresh()
             self.exported = False
             self.update_auto_fps()
             for key, info in self.clips.items():
@@ -471,6 +804,7 @@ class SyncoApp:
                             if os.path.normcase(os.path.abspath(r["path"])) not in removed] or None
             self.update_auto_fps()
         self.refresh_folders()
+        self.timeline.refresh()
         self.status.set(f"Removed {len(selected)} clip(s)." if self.clips else IDLE_HINT)
         if self.results and not any(r["start"] is not None for r in self.results):
             self.status.set(NO_POSITION)
@@ -507,6 +841,7 @@ class SyncoApp:
             self.clips[key] = info
             self.set_row(key, info, result)
         self.refresh_folders()
+        self.timeline.refresh()
         self.update_auto_fps()
         self.progress.configure(maximum=1, value=1)
         count = sum(r["start"] is not None for r in results)
@@ -588,6 +923,10 @@ class SyncoApp:
 
 
 def main():
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Synco.App")
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:

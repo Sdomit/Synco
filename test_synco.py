@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from synco_app import SyncoApp
+from synco_app import SyncoApp, make_logo
 from synco_core import (FFMPEG, _pathurl, _snap_rate, export_xmeml, find_offset,
                         load_audio, probe, require_ffmpeg, sync)
 
@@ -415,10 +415,11 @@ def test_gui_feedback():
 
             scale = root.winfo_fpixels("1i") / 96
             w, h = round(720 * scale), round(380 * scale)
-            assert root.minsize() == (w, h)
             root.geometry(f"{w}x{h}")
             root.deiconify()
             root.update()
+            assert root.minsize()[0] == w and root.minsize()[1] >= h
+            h = root.minsize()[1]
             assert (root.winfo_width(), root.winfo_height()) == (w, h)
             for widget in (app.tree, app.sync_button, app.export_button, app.progress, app.status_label):
                 x = widget.winfo_rootx() - root.winfo_rootx()
@@ -451,6 +452,7 @@ def test_gui_feedback():
                     time.sleep(0.01)
                 assert app.status.get() == "Sync cancelled" and not error.called
                 assert app.results is results and app.export_button.instate(["!disabled"])
+                assert len(app.timeline.bars) == 17
                 assert app.cancel_button.instate(["disabled"])
                 app.clear()
                 app.media_added(([(keys[0], {})], []))
@@ -492,10 +494,210 @@ def test_gui_feedback():
             app.tree.selection_set(keys[0], keys[2])
             app.remove_selected()
             assert app.export_button.instate(["disabled"])
+            assert not app.timeline.winfo_manager()
             with patch("synco_app.filedialog.asksaveasfilename") as save:
                 app.export()
                 assert not save.called and app.status.get() == "Nothing to export - no clip has a sync position"
     finally:
+        root.destroy()
+
+
+def test_gui_timeline():
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        palette = {(22, 35, 63), (79, 141, 255), (255, 176, 32)}
+        for size in (16, 32, 48, 64):
+            image = make_logo(root, size)
+            assert (image.width(), image.height()) == (size, size)
+            assert image.transparency_get(0, 0) and image.get(size // 2, size // 2) in palette
+            blue = {(x, y) for x in range(size) for y in range(size // 2)
+                    if image.get(x, y) == (79, 141, 255)}
+            amber = {(x, size - 1 - y) for x in range(size) for y in range(size // 2, size)
+                     if image.get(x, y) == (255, 176, 32)}
+            assert blue and blue == amber
+            xs = sorted(x for x, y in blue if y == (size * 2 // 3 - 1) // 2)
+            gaps = [b - a - 1 for a, b in zip(xs, xs[1:]) if b > a + 1]
+            assert len(gaps) == 2 * min(5, 2 + size // 16) - 1 and len(set(gaps)) == 1
+            assert abs(xs[0] - (size - 1 - xs[-1])) <= 1
+
+        app = SyncoApp(root)
+        timeline = app.timeline
+        canvas = timeline.canvas
+        root.attributes("-alpha", 0)
+        root.deiconify()
+        root.update()
+        assert not timeline.winfo_ismapped()
+        base_min = root.minsize()
+        results, keys = [], []
+
+        def labels():
+            return [canvas.itemcget(item, "text") for item in canvas.find_withtag("lane")]
+
+        def clip(folder, name, start, duration, component=None, score=80):
+            group = os.path.abspath(folder)
+            path = os.path.join(group, name)
+            key = os.path.normcase(path)
+            video = name.endswith(".mov")
+            info = dict(path=path, group=group, has_audio=True, has_video=video, duration=duration)
+            app.clips[key] = info
+            app.tree.insert("", "end", iid=key)
+            keys.append(key)
+            results.append(dict(path=path, group=group, info=info, start=start, component=component,
+                                confidence=score, reference=not video and start is not None))
+
+        clip("B", "later.mov", 44, 8, 1)
+        clip("Recorder", "rec.wav", 0, 30, 0)
+        clip("A", "a.mov", 2, 12, 0)
+        clip("B", "earlier.mov", 5, 14, 0, 15)
+        clip("A", "unmatched.mov", None, 40)
+        clip("A", "silent.mov", None, 20)
+        app.sync_finished(results)
+        root.update()
+        assert timeline.winfo_ismapped()
+        assert labels() == ["Recorder", "B", "A", "Not synced"]
+        assert len(canvas.find_withtag("bar")) == len(results)
+        bars = [timeline.bars[key] for key in keys]
+        assert [canvas.itemcget(b, "fill") for b in bars] == [
+            "#2f6fde", "#1b3f8f", "#2f6fde", "#d9a300", "#b8b8b8", "#b8b8b8"]
+        coords = [canvas.coords(b) for b in bars]
+        assert coords[3][0] < coords[0][0] and coords[3][1] == coords[0][1]
+        assert coords[4][0] == coords[1][0] and coords[4][2] == coords[5][0]
+        assert coords[1][2] < canvas.coords("separator")[0] < coords[0][0]
+        assert {"group 1", "group 2"} <= {timeline.ruler.itemcget(i, "text")
+                                         for i in timeline.ruler.find_all() if timeline.ruler.type(i) == "text"}
+
+        x, y = round(coords[3][0] + 6), round((coords[3][1] + coords[3][3]) / 2)
+        canvas.event_generate("<Motion>", x=x, y=y)
+        assert all(s in app.detail.get() for s in ("earlier.mov", " |  B  | ", "0:00:05.000", "synced"))
+        canvas.event_generate("<Button-1>", x=x, y=y)
+        canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
+        root.update()
+        assert app.tree.selection() == (keys[3],) and app.tree.focus() == keys[3]
+        canvas.event_generate("<Motion>", x=2, y=y)
+        assert app.detail.get() == results[3]["path"]
+        app.tree.selection_set(keys[2])
+        root.update()
+        assert canvas.itemcget(bars[2], "outline") == "#ff7a00"
+        assert float(canvas.itemcget(bars[2], "width")) == 2 and not canvas.itemcget(bars[3], "outline")
+        app.remove_button.invoke()
+        root.update()
+        assert set(timeline.bars) == set(keys) - {keys[2]}
+
+        for i in range(9):
+            clip(f"Extra{i}", f"{i}.mov", i, 1, 0)
+        app.sync_finished([r for r in results if os.path.normcase(r["path"]) in app.clips])
+        w, h = base_min
+        root.geometry(f"{w}x{h}")
+        root.update()
+        assert len(timeline.lanes) == 12 and timeline.scroll.winfo_ismapped()
+        assert canvas.winfo_height() in range(timeline.row_height, 6 * timeline.row_height + 1, timeline.row_height)
+        canvas.yview_moveto(0)
+        canvas.event_generate("<MouseWheel>", delta=-120)
+        assert canvas.yview()[0] > 0
+        canvas.yview_moveto(1)
+        app.tree.selection_set(keys[1])
+        root.update()
+        assert canvas.yview()[0] == 0
+        app.tree.selection_set(keys[-1])
+        root.update()
+        bar = canvas.coords(timeline.bars[keys[-1]])
+        assert canvas.canvasy(0) <= bar[1] < bar[3] <= canvas.canvasy(canvas.winfo_height())
+        app.tree.yview_moveto(0)
+        second = app.tree.bbox(app.tree.get_children()[1])
+        assert second and second[1] + second[3] <= app.tree.winfo_height()
+        h = root.winfo_height()
+        assert root.minsize() == (w, h)
+        for widget in (app.cancel_button, app.sync_button, app.export_button, app.progress, app.status_label):
+            x, y = widget.winfo_rootx() - root.winfo_rootx(), widget.winfo_rooty() - root.winfo_rooty()
+            assert widget.winfo_ismapped() and widget.winfo_width() >= widget.winfo_reqwidth()
+            assert 0 <= x < x + widget.winfo_width() <= w and 0 <= y < y + widget.winfo_height() <= h
+        with patch("synco_app.messagebox.askokcancel", return_value=True):
+            current = app.results
+            extra = dict(app.clips[keys[1]], path=os.path.abspath("extra.wav"))
+            app.media_added(([(os.path.normcase(extra["path"]), extra)], []))
+            root.update()
+            assert app.results is None and not timeline.winfo_ismapped()
+            app.sync_finished([*current, dict(path=extra["path"], group=extra["group"], info=extra, start=None)])
+            app.clear_button.invoke()
+        root.update()
+        assert not timeline.winfo_ismapped() and not canvas.find_withtag("bar")
+        assert root.minsize() == base_min
+
+        root.geometry(f"{app.pixels(960)}x{app.pixels(550)}")
+        results.clear()
+        keys.clear()
+        clip("Camera", "first.mov", 13, 10, 0)
+        clip("Camera", "next.mov", 27, 30, 1)
+        app.sync_finished(results)
+        root.update()
+        assert labels() == ["Camera"] and (timeline.origin, timeline.duration) == (13, 44)
+        before = [canvas.coords(timeline.bars[k])[::2] for k in keys]
+        clip("Camera", "broken.mov", None, 60)
+        results[-1]["error"] = "unreadable"
+        clip("Camera", "empty.mov", None, 0)
+        for i in range(30):
+            clip("Camera", f"long{i}.mov", None, 600)
+        app.sync_finished(results)
+        root.update()
+        for key, bounds in zip(keys, before):
+            assert all(abs(a - b) <= 1 for a, b in zip(canvas.coords(timeline.bars[key])[::2], bounds))
+        grey_end = canvas.coords(timeline.bars[keys[-1]])[2]
+        for key in keys[2:4]:
+            item = timeline.bars[key]
+            left, top, right, bottom = canvas.coords(item)
+            assert left == grey_end and right - left == app.pixels(10)
+            assert right <= before[1][1] + 1 and canvas.itemcget(item, "fill") == "#b00020"
+            x, y = round((left + right) / 2), round((top + bottom) / 2)
+            canvas.event_generate("<Motion>", x=x, y=y)
+            canvas.event_generate("<Button-1>", x=x, y=y)
+            canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
+            root.update()
+            assert app.tree.selection() == (key,)
+            grey_end = right
+        app.tree.selection_set(keys[0])
+        app.remove_selected()
+        root.update()
+        assert (timeline.origin, timeline.duration) == (27, 30)
+        assert canvas.coords(timeline.bars[keys[1]])[0] == timeline.gutter
+        ticks = [timeline.ruler.coords(i)[0] for i in timeline.ruler.find_all()
+                 if timeline.ruler.type(i) == "line"]
+        assert ticks and ticks[0] > timeline.gutter
+
+        app.tree.selection_set(app.tree.get_children())
+        app.remove_selected()
+        results.clear()
+        keys.clear()
+        for i, (start, duration) in enumerate(((0, 100), (20, 10), (0, 100))):
+            clip("Camera", f"overlap{i}.mov", start, duration, i)
+        app.sync_finished(results)
+        root.update()
+        boxes = [canvas.bbox(timeline.bars[k]) for k in keys]
+        assert len({b[1] for b in boxes}) == len(set(boxes)) == 3 and labels() == ["Camera"]
+        groups = [timeline.ruler.itemcget(i, "text") for i in timeline.ruler.find_all()
+                  if timeline.ruler.type(i) == "text"]
+        assert [s for s in groups if s.startswith("group ")] == ["group 1", "group 2"]
+        clip("Camera", "audio.wav", 0, 100, 0)
+        app.sync_finished(results)
+        root.update()
+        assert labels() == ["Camera (audio)", "Camera (video)"]
+        long_label = "Recorder/" * 10 + "Camera (video)"
+        head, tail = timeline.lane_label(long_label).split("…")
+        assert head and tail and long_label.startswith(head) and long_label.endswith(tail)
+
+        chip_count = canvas.winfo_width() // app.pixels(10) + 1
+        for i in range(chip_count):
+            clip("Camera", f"empty{i}.mov", None, 0)
+        app.sync_finished(results)
+        root.update()
+        assert labels().count("Not synced") == 1
+        app.tree.selection_set(keys[-1])
+        root.update()
+        left, top, right, bottom = canvas.coords(timeline.bars[keys[-1]])
+        assert timeline.gutter <= left < right <= canvas.winfo_width()
+        assert canvas.canvasy(0) <= top < bottom <= canvas.canvasy(canvas.winfo_height())
+    finally:
+        root.withdraw()
         root.destroy()
 
 
@@ -902,6 +1104,7 @@ if __name__ == "__main__":
     test_track_layout()
     test_gui_groups()
     test_gui_feedback()
+    test_gui_timeline()
     test_gui_drop_keys()
     test_export_rates()
     test_recorder_media()
