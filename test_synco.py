@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 import json
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -14,13 +16,14 @@ from unittest.mock import patch
 import numpy as np
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QUrl
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton
 
 import synco_core
 import synco_cache
+import synco_tools
 from synco_app import (AMBER, BLUE, GRAY, NAVY, NO_POSITION, RED, TEXT, Cancelled, ExportDialog, SyncoApp,
                        configure, key_for, wedding_demo)
 from synco_playback import Mixer, active_tracks, clip_at, frame_timecode, grid_size
@@ -118,7 +121,7 @@ def test_media():
         bad.write_bytes(b"not a movie")
         paths = [cams[0], zoom, noise, cams[1], bad]
         updates = []
-        results = sync(paths, progress=lambda *args: updates.append(args))
+        results = sync(paths, progress=lambda *args: updates.append(args), place_unmatched=False)
         for r in results[:4]:
             assert r["envelope"].dtype == np.float16
             assert r["envelope"].min() >= 0 and r["envelope"].max() == 1
@@ -207,7 +210,7 @@ def test_media():
         cams[0].rename(card1 / cams[0].name)
         next_clip = movie(card2, "next.mp4", signal[60 * sr:66 * sr], sr)
         subprocess.run([sys.executable, Path(__file__).with_name("synco_core.py"), "-o", out,
-                        "--force", camera, root / "camB", zoom], check=True, capture_output=True)
+                        "--force", "--no-place-unmatched", camera, root / "camB", zoom], check=True, capture_output=True)
         xml = ET.parse(out)
         tracks = xml.findall("sequence/media/video/track")
         assert len(tracks) == 2
@@ -480,8 +483,8 @@ def gui():
             app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def wait_worker(window):
-    deadline = time.monotonic() + 5
+def wait_worker(window, timeout=5):
+    deadline = time.monotonic() + timeout
     while window.busy and time.monotonic() < deadline:
         QApplication.processEvents()
         time.sleep(.005)
@@ -1256,7 +1259,8 @@ def test_cli():
             with out.open("rb"):
                 locked = run("--force", "-o", out, media, copy, combined=True)
             assert locked.returncode == 1 and "Traceback" not in locked.stdout
-            last_row, error = locked.stdout.splitlines()[-2:]
+            *output, error = locked.stdout.splitlines()
+            last_row = next(line for line in reversed(output) if "\t" in line)
             assert last_row.endswith("\tsynced") and out.name in error
 
 
@@ -1289,7 +1293,10 @@ def test_analysis_cache():
             assert not run.called
             stat = paths[1].stat()
             os.utime(paths[1], ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
-            equal(serial, sync(paths))
+            updated = sync(paths)
+            assert updated[1]["record_start"] == serial[1]["record_start"] + 2
+            serial[1]["record_start"] = serial[1]["info"]["record_start"] = updated[1]["record_start"]
+            equal(serial, updated)
 
             def decodes():
                 return [args[0][args[0].index("-i") + 1] for args, _ in run.call_args_list if args[0][0] == FFMPEG]
@@ -1402,9 +1409,150 @@ def test_parallel_cancel():
             assert len(processes) == workers
 
 
+def test_devices_and_time():
+    from datetime import datetime, timezone
+    stamp = datetime(2026, 4, 1, 9, tzinfo=timezone.utc).timestamp()
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        def ff(*args):
+            subprocess.run([FFMPEG, "-nostdin", "-v", "error", *args], check=True)
+        def camera(name, model, start):
+            date = datetime.fromtimestamp(stamp + start, timezone.utc).isoformat()
+            path = root / name
+            ff("-f", "lavfi", "-i", "color=size=64x48:r=25:d=1", "-c:v", "mpeg4",
+               "-metadata", "creation_time=" + date, "-metadata", "make=Sony", "-metadata", "model=" + model,
+               "-movflags", "use_metadata_tags", path)
+            return path
+        early = camera("z.mp4", "Alpha", 0)
+        late = camera("a.mp4", "Alpha", 20)
+        other = camera("b.mp4", "Beta", 30)
+        os.utime(other, (stamp+30,) * 2)
+        for name in ("GX010123", "GX020123", "GX010124"):
+            ff("-i", early, "-map_metadata", "-1", "-c", "copy", root / (name + ".mp4"))
+        zoom = root / "ZOOM0001_Tr1.wav"
+        ff("-f", "lavfi", "-i", "anoisesrc=r=8000:d=1", "-write_bext", "1", "-metadata", "originator=ZOOM H6",
+           "-metadata", "origination_date=2026-04-01", "-metadata", "origination_time=09:00:00",
+           "-metadata", "time_reference=259200800", zoom)
+        shutil.copyfile(zoom, root / "ZOOM0001_Tr2.wav")
+        updates = []
+        infos, errors = synco_tools.read_media([root], progress=lambda *u: updates.append(u))
+        assert not errors and updates[-1][:2] == (8, 8)
+        assert [u[0] for u in updates] == sorted(u[0] for u in updates)
+        devices = {Path(i["path"]).name: i["group"] for i in infos}
+        assert set(devices.values()) == {"Sony Alpha", "Sony Beta", "GoPro GX", "ZOOM H6"}, devices
+        assert devices["z.mp4"] == devices["a.mp4"] == "Sony Alpha"
+        by_name = {Path(i["path"]).name: i for i in infos}
+        assert by_name["b.mp4"]["record_start"] == stamp + 29
+        assert by_name[zoom.name]["record_start"] == stamp + .1
+        stripped = dict(by_name["ZOOM0001_Tr2.wav"], group=None, make=None, model=None)
+        assert set(synco_core.detect_devices([stripped, dict(by_name[zoom.name], group=None)]).values()) == {"ZOOM H6"}
+        assert by_name[early.name]["creation_time"].tzinfo == timezone.utc
+        placed = [dict(info=i, path=i["path"], group=i["group"], start=i["record_start"] - stamp)
+                  for i in (by_name[late.name], by_name[early.name])]
+        tr, = synco_core.build_tracks(placed, 25)
+        assert [Path(c["result"]["path"]).name for c in tr["clips"]] == ["z.mp4", "a.mp4"]
+        results = [dict(path=str(n), info=dict(has_video=True, duration=5), group=g, record_start=t)
+                   for n, (g, t) in enumerate((("A", 100), ("B", 101), ("A", 130), ("C", 131), ("D", 180), ("E", 181)))]
+        comps = [(results[i]["record_start"], i, {i: 0, i+1: 1}) for i in (4, 2, 0)]
+        _place_components(comps, results)
+        assert [(r["start"], r["placement"]) for r in results[::2]] == [(0, "audio"), (30, "timestamp"), (46, "order")]
+        # A later audio link verifies the clocks of two otherwise unrelated overlapping takes.
+        results = [dict(path=str(n), info=dict(has_video=True, duration=5), group=g, record_start=t)
+                   for n, (g, t) in enumerate((("A", 100), ("X", 101), ("B", 102), ("Y", 103),
+                                               ("A", 130), ("B", 131)))]
+        _place_components([(i, i, {i: 0, i+1: 1}) for i in (0, 2, 4)], results)
+        assert [r["start"] for r in results[::2]] == [0, 2, 30]
+        source = speech(np.random.default_rng(372), 10, SR)
+        wav(root/"reference.wav", source, SR)
+        wav(root/"matched.wav", source[2*SR:7*SR], SR)
+        unmatched = root/"unmatched.wav"
+        wav(unmatched, speech(np.random.default_rng(994), 4, SR), SR)
+        os.utime(root/"matched.wav", (stamp+5,)*2)
+        os.utime(unmatched, (stamp+14,)*2)
+        groups = {root/"reference.wav": "master", root/"matched.wav": "device", unmatched: "device"}
+        updates.clear()
+        ref, matched, extra = sync(groups, groups=groups, progress=lambda *u: updates.append(u), detailed_progress=True)
+        fractions = [n / total for n, total, _ in updates]
+        assert fractions == sorted(fractions) and fractions[-1] == 1
+        assert extra["placement"] == "timestamp" and extra["confidence"] is None and not extra["reference"]
+        assert abs(extra["start"] - matched["start"] - 10) < .001
+        track = next(t for t in synco_core.build_tracks([ref, matched, extra], 25) if t["group"] == "device")
+        assert [c["result"]["path"] for c in track["clips"]] == [matched["path"], extra["path"]]
+        assert synco_core.placement_status(extra) == "placed by file time (not audio-verified)"
+        with gui() as window:
+            window.add_media([root])
+            wait_worker(window)
+            key = key_for(early)
+            before = window.clips[key]["group"]
+            def pick():
+                menu = QApplication.activePopupWidget()
+                try:
+                    move = menu.findChild(QMenu, "moveDevice")
+                    next(a for a in move.actions() if a.text() == "Sony Beta").trigger()
+                finally:
+                    menu.close()
+            QTimer.singleShot(20, pick)
+            window.context_menu(key, QPoint())
+            assert window.clips[key]["group"] == "Sony Beta"
+            window.undo_stack.undo()
+            assert window.clips[key]["group"] == before
+
+
+def test_worker_heartbeat():
+    with tempfile.TemporaryDirectory() as temp, gui() as window:
+        root = Path(temp)
+        source = speech(np.random.default_rng(715), 8, SR)
+        wav(root/"take000.wav", source, SR)
+        for n in range(1, 200):
+            shutil.copyfile(root/"take000.wav", root/f"take{n:03}.wav")
+        timer = QTimer(interval=20)
+        ticks = []
+        timer.timeout.connect(lambda: ticks.append(time.perf_counter()))
+        def monitor(start):
+            ticks[:] = [time.perf_counter()]
+            timer.start()
+            start()
+            deadline = time.monotonic() + 60
+            while window.busy and time.monotonic() < deadline:
+                QApplication.processEvents()
+                time.sleep(.001)
+            timer.stop()
+            ticks.append(time.perf_counter())
+            assert not window.busy and len(ticks) > 2
+            worst = max(np.diff(ticks))
+            assert worst < .2, worst
+            return worst
+        adding = monitor(lambda: window.add_media([root]))
+        assert len(window.clips) == 200
+        # Exercise parallel FFT matching without manufacturing 19,900 identical pairs.
+        window.clips = dict(list(window.clips.items())[:24])
+        window.refresh()
+        syncing = monitor(window.sync)
+        print(f"Longest heartbeat interval: import {adding*1000:.0f} ms, sync {syncing*1000:.0f} ms")
+        assert len(window.results) == 24 and all(r["start"] is not None for r in window.results)
+
+
+def test_mobile_devices():
+    root = Path(os.environ.get("SYNCO_SAMPLE_DIR", ""))
+    if not os.environ.get("SYNCO_SAMPLE_DIR") or not root.is_dir():
+        print("SKIP Mobile Devices sample")
+        return
+    groups = synco_tools.media_groups([root])
+    assert len(set(groups.values())) == 3
+    results = {Path(r["path"]).name: r for r in sync(groups, groups=groups, cache=False)}
+    assert sum(r["info"]["has_video"] for r in results.values()) == 2
+    anchor = results["20261118_204229.mp4"]["start"]
+    for name, offset in (("video.mp4", 3.882), ("sound.mp3", 3.835)):
+        assert results[name]["placement"] == "audio" and abs(results[name]["start"] - anchor - offset) <= .002
+
+
 def main():
     began = time.perf_counter()
     assert _pathurl(Path(r"\\nas01\projects\cam A\C0001.MP4")) == "file://nas01/projects/cam%20A/C0001.MP4"
+    test_devices_and_time()
+    test_worker_heartbeat()
+    test_mobile_devices()
+    print(f"Device and progress tests {time.perf_counter() - began:.2f} s")
     test_offsets()
     test_media()
     test_drift()

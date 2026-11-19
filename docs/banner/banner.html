@@ -1,0 +1,86 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #121317; --panel: #1e1f22; --line: #33353c; --text: #eef0f4; --muted: #9a9ca3;
+    --accent: #4f8dff; --amber: #ffb020;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: var(--w); height: var(--h); overflow: hidden; }
+  body {
+    background:
+      radial-gradient(900px 520px at 78% 62%, rgba(79,141,255,.22), transparent 60%),
+      radial-gradient(700px 420px at 12% 0%, rgba(255,176,32,.10), transparent 60%),
+      linear-gradient(160deg, #15161b 0%, #0d0e11 100%);
+    color: var(--text);
+    font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    position: relative;
+  }
+  body::before {
+    content: ""; position: absolute; inset: 0;
+    background-image: linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px),
+                      linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px);
+    background-size: 40px 40px;
+    mask-image: radial-gradient(ellipse at 70% 55%, #000 10%, transparent 75%);
+  }
+  .copy { position: absolute; z-index: 2; }
+  .brand { display: flex; align-items: center; gap: 22px; }
+  .brand img { width: var(--logo); height: var(--logo); border-radius: 22%; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  .brand h1 { font-size: var(--title); font-weight: 700; letter-spacing: -.035em; line-height: 1; }
+  .tagline { margin-top: 22px; font-size: var(--tag); line-height: 1.25; font-weight: 600; letter-spacing: -.01em; max-width: var(--tagw); }
+  .tagline em { font-style: normal; background: linear-gradient(90deg, var(--accent), #8fb6ff); -webkit-background-clip: text; color: transparent; }
+  .sub { margin-top: 12px; color: var(--muted); font-size: var(--subsize); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; max-width: var(--tagw); }
+  .chip { border: 1px solid var(--line); background: rgba(30,31,34,.75); color: #cfd3dc; border-radius: 999px; padding: 6px 13px; font-size: var(--chip); font-weight: 600; }
+  .chip b { color: var(--amber); font-weight: 700; }
+  .shot {
+    position: absolute; z-index: 1; border-radius: 14px; overflow: hidden;
+    border: 1px solid #3a3d46;
+    box-shadow: 0 30px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(79,141,255,.15), 0 0 90px rgba(79,141,255,.18);
+    transform: perspective(1600px) rotateY(-9deg) rotateX(3deg);
+    transform-origin: left center;
+  }
+  .shot img { display: block; width: 100%; }
+  .cta {
+    position: absolute; z-index: 3; display: flex; align-items: center; gap: 10px;
+    background: var(--accent); color: #fff; font-weight: 700; font-size: var(--chip);
+    border-radius: 10px; padding: 0 18px; height: 44px; box-shadow: 0 8px 28px rgba(79,141,255,.45);
+  }
+  .cta small { opacity: .85; font-weight: 600; }
+</style>
+</head>
+<body>
+  <div class="copy" id="copy">
+    <div class="brand"><img src="../images/logo.png" alt=""><h1>Synco</h1></div>
+    <p class="tagline">Sync every camera to your recorder. <em>Edit in minutes.</em></p>
+    <p class="sub">Open-source multicam audio sync for Windows</p>
+    <div class="chips">
+      <span class="chip">Premiere Pro</span><span class="chip">DaVinci Resolve</span>
+      <span class="chip">Final Cut Pro</span><span class="chip">Avid</span><span class="chip">OpenTimelineIO</span>
+      <span class="chip"><b>Drift</b> correction</span>
+    </div>
+  </div>
+  <div class="shot" id="shot"><img src="../images/hero.png" alt=""></div>
+  <div class="cta" id="cta">Download for Windows <small>GPL-3.0 · free</small></div>
+<script>
+  const p = new URLSearchParams(location.search);
+  const mode = p.get("mode") || "social";
+  const L = {
+    social: { w: 1280, h: 640, logo: 76, title: 76, tag: 34, tagw: 520, sub: 18, chip: 14,
+              copy: [72, 104], shot: [640, 112, 760], cta: [72, 532] },
+    hero:   { w: 1600, h: 560, logo: 72, title: 72, tag: 36, tagw: 640, sub: 19, chip: 15,
+              copy: [96, 88], shot: [820, 70, 880], cta: [96, 470] },
+  }[mode];
+  const r = document.documentElement.style;
+  r.setProperty("--w", L.w + "px"); r.setProperty("--h", L.h + "px");
+  r.setProperty("--logo", L.logo + "px"); r.setProperty("--title", L.title + "px");
+  r.setProperty("--tag", L.tag + "px"); r.setProperty("--tagw", L.tagw + "px");
+  r.setProperty("--subsize", L.sub + "px"); r.setProperty("--chip", L.chip + "px");
+  Object.assign(document.getElementById("copy").style, { left: L.copy[0] + "px", top: L.copy[1] + "px" });
+  Object.assign(document.getElementById("shot").style, { left: L.shot[0] + "px", top: L.shot[1] + "px", width: L.shot[2] + "px" });
+  Object.assign(document.getElementById("cta").style, { left: L.cta[0] + "px", top: L.cta[1] + "px" });
+</script>
+</body>
+</html>

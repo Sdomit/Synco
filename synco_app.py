@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 import re
 import subprocess
 import sys
 import threading
+import time
 import tempfile
 import logging
 from collections import Counter
@@ -13,14 +15,14 @@ from math import ceil, floor
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QObject, QPointF, QRectF,
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QEventLoop, QModelIndex, QObject, QPointF, QRectF,
                             QSettings, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
                            QPen, QPixmap, QPixmapCache, QPolygonF, QShortcut, QUndoCommand, QUndoStack)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout,
                                QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QInputDialog, QPlainTextEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QSlider, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QToolBar,
                                QToolTip, QVBoxLayout, QWidget)
 
@@ -34,11 +36,10 @@ from synco_playback import AudioTransport, CameraGrid, frame_timecode
 BG, PANEL, RAISED, BORDER = "#1e1f22", "#26272b", "#2f3036", "#3a3b41"
 TEXT, MUTED, BLUE, AMBER, RED, NAVY = "#e6e6e6", "#9a9ca3", "#4f8dff", "#ffb020", "#ff5c5c", "#2a4f9e"
 GRAY = "#50535d"
-IDLE_HINT = ("Add one folder per camera plus the recorder audio. "
-             "Clips in the same folder are treated as one camera.")
+IDLE_HINT = "Drop media files or a folder to detect cameras and audio recorders."
 NO_POSITION = "Nothing to export - no clip has a sync position"
 FPS_CHOICES = ("23.976", "24", "25", "29.97", "30", "50", "59.94", "60")
-COLUMNS = ("Name", "Folder", "Type", "Duration", "Start", "Confidence", "Group", "Status", "Drift")
+COLUMNS = ("Name", "Device", "Type", "Duration", "Start", "Confidence", "Group", "Status", "Drift")
 QSS = """
 QWidget { color: #e6e6e6; }
 QMainWindow, QAbstractScrollArea, QStatusBar { background: #1e1f22; }
@@ -211,6 +212,8 @@ def feedback(info, result):
     if start is not None:
         if result.get("manual"):
             return "placed manually", "manual", BLUE
+        if result.get("placement") in ("timestamp", "clock", "order"):
+            return synco_core.placement_status(result), "", AMBER
         if result.get("reference"):
             return "synced", "reference", NAVY
         if score is None:
@@ -245,12 +248,7 @@ class ClipModel(QAbstractTableModel):
 
     def refresh(self, clips, results, fps=25):
         indexed = {key_for(r["path"]): r for r in results or ()}
-        groups = {i["group"] for i in clips.values()}
-        try:
-            common = os.path.commonpath(groups)
-            labels = {g: os.path.relpath(g, common) for g in groups}
-        except ValueError:
-            labels = {}
+        labels = synco_core.device_labels(i["group"] for i in clips.values())
         rows = []
         for key, info in clips.items():
             r = indexed.get(key, {})
@@ -260,9 +258,7 @@ class ClipModel(QAbstractTableModel):
                 status += f" (nudged {frames:+d}f)"
             drift = r.get("drift_ppm")
             start, group = r.get("start"), r.get("component")
-            folder = labels.get(info["group"], ".")
-            if folder == ".":
-                folder = Path(info["group"]).name or info["group"]
+            folder = labels[info["group"]]
             kind = "Video" if info.get("has_video") else "Audio" if info.get("has_audio") else ""
             name, duration = Path(info["path"]).name, info.get("duration")
             values = (name, folder, kind, timecode(duration) if duration is not None else "",
@@ -272,6 +268,7 @@ class ClipModel(QAbstractTableModel):
             sort = (name.casefold(), folder.casefold(), kind, duration, start, r.get("confidence"), group, status, drift)
             rows.append(ClipRow(key, values, sort, color, info, r))
         self.beginResetModel()
+        rows.sort(key=lambda row: synco_core.record_order(row.result if row.result.get("record_start") is not None else row.info))
         self.rows = rows
         self.positions = {row.key: i for i, row in enumerate(rows)}
         self.endResetModel()
@@ -891,10 +888,31 @@ def section(title, glyph):
 
 
 class WorkerSignals(QObject):
+    locate = Signal(object, object)
     release = Signal(str, str, str)
-    progress = Signal(int, int, str)
+    progress = Signal(float, float, str)
     finished = Signal(object, str)
     job = Signal(str, str)
+
+
+class MoveDevice(QUndoCommand):
+    def __init__(self, window, keys, group):
+        super().__init__("Move to device")
+        self.window = window
+        self.original = {k: (window.clips[k]["group"], window.clips[k].get("auto_device", False)) for k in keys}
+        self.group = group
+
+    def apply(self, undo):
+        for key, old in self.original.items():
+            group, automatic = old if undo else (self.group, False)
+            self.window.clips[key].update(group=group, auto_device=automatic)
+        self.window.refresh()
+
+    def undo(self):
+        self.apply(True)
+
+    def redo(self):
+        self.apply(False)
 
 
 class MoveClip(QUndoCommand):
@@ -1033,8 +1051,11 @@ class ExportDialog(QDialog):
                 while True:
                     self.suggested = tools.output_name(self.folder, self.project.text() or sequence,
                                                        "sync", sequence, self.extension(), version)
-                    if not self.suggested.exists():
-                        break
+                    try:
+                        if not self.suggested.exists():
+                            break
+                    except PermissionError:
+                        break  # accept() reports the folder error when Export is clicked.
                     version += 1
             self.path.setText(str(self.suggested))
 
@@ -1094,6 +1115,15 @@ class ExportDialog(QDialog):
     def validate(self):
         self.save.setEnabled(bool(self.selected_formats() and self.path.text().strip() and self.preview.rowCount()))
 
+    def accept(self):
+        directory = Path(self.path.text().strip()).expanduser().absolute().parent
+        try:
+            synco_core.check_output_directory(directory)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export", str(exc))
+            return
+        super().accept()
+
 
 class SyncoApp(QMainWindow):
     def __init__(self, settings=None, restore=True):
@@ -1115,7 +1145,11 @@ class SyncoApp(QMainWindow):
         self.audio = AudioTransport(self)
         self.audio.advanced.connect(self.advance)
         self.audio.failed.connect(self.audio_failed)
+        self.progress_lock = threading.Lock()
+        self.progress_timer = QTimer(self, interval=50)
+        self.progress_timer.timeout.connect(self.flush_progress)
         self.signals = WorkerSignals(self)
+        self.signals.locate.connect(self.answer_locate)
         self.signals.release.connect(self.show_update)
         self.signals.progress.connect(self.on_progress)
         self.signals.finished.connect(self.worker_finished)
@@ -1191,6 +1225,10 @@ class SyncoApp(QMainWindow):
             edit.addAction(item)
             self.undo_actions.append(item)
         action(edit, "Select All", self.table.selectAll, "Ctrl+A")
+        self.place_unmatched = edit.addAction("Place unmatched clips by recording time")
+        self.place_unmatched.setCheckable(True)
+        self.place_unmatched.setChecked(self.settings.value("placeUnmatched", True, type=bool))
+        self.place_unmatched.toggled.connect(lambda on: self.settings.setValue("placeUnmatched", on))
         self.menu_remove = action(edit, "Remove", self.remove_button.click, "Delete")
         edit.addSeparator()
         self.preferences_action = action(edit, "Preferences...", self.preferences)
@@ -1266,8 +1304,8 @@ class SyncoApp(QMainWindow):
         self.settings.setValue("recentProjects", [path, *(p for p in self.recent() if key_for(p) != key_for(path))][:5])
         self.populate_recent()
 
-    def project_data(self, base):
-        return dict(format="synco-project", version=1, clips=synco_project.pack(self.clips, self.results, base),
+    def project_data(self):
+        return dict(format="synco-project", version=1,
                     names=self.timeline.names, muted=sorted(self.timeline.muted), solo=sorted(self.timeline.solo),
                     project_name=self.project_name, formats=self.export_formats,
                     sequence=self.sequence.text(), fps=self.fps.currentIndex(), multicam=self.multi.isChecked(),
@@ -1277,18 +1315,22 @@ class SyncoApp(QMainWindow):
         if path is None and self.project_path is None:
             return self.save_as()
         path = Path(path or self.project_path).absolute()
-        try:
-            synco_project.write(path, self.project_data(path.parent))
-        except (OSError, TypeError, ValueError) as exc:
-            QMessageBox.warning(self, "Save project", str(exc))
-            return False
-        self.clear_autosave()
-        self.project_path = path
-        self.dirty = False
-        self.undo_stack.setClean()
-        self.update_title()
-        self.remember()
-        return True
+        def saved(_):
+            self.clear_autosave()
+            self.project_path = path
+            self.dirty = False
+            self.undo_stack.setClean()
+            self.update_title()
+            self.remember()
+        return self.write_project(path, path.parent, self.project_data(), saved)
+
+    def write_project(self, path, base, data, done):
+        def work():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data["clips"] = synco_project.pack(self.clips, self.results, base, self.report_progress)
+            self.report_progress(len(self.clips), len(self.clips)+1, "Writing - " + path.name)
+            synco_project.write(path, data, self.report_progress)
+        return self.wait_for_worker("Saving project…", work, done)
 
     def save_as(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save project", str(self.project_path or "Untitled.synco"),
@@ -1310,8 +1352,26 @@ class SyncoApp(QMainWindow):
         if box.clickedButton() == locate:
             return QFileDialog.getExistingDirectory(self, "Locate missing media")
 
-    def apply_project(self, path, data, base, recovered=False):
-        clips, results, groups, relinked = synco_project.unpack(data["clips"], base, self.locate_missing)
+    def answer_locate(self, missing, reply):
+        try:
+            reply.append(self.locate_missing(missing))
+        finally:
+            reply[0].set()
+
+    def unpack_project(self, data, base):
+        def locate(missing):
+            reply = [threading.Event()]
+            self.signals.locate.emit(missing, reply)
+            while not reply[0].wait(.1):
+                if self.cancel_event.is_set():
+                    raise Cancelled()
+            return reply[-1]
+        def progress(n, total, item):
+            self.report_progress(1 + n / max(1, total), 2, f"{item} ({n} of {total})")
+        return synco_project.unpack(data["clips"], base, locate, progress)
+
+    def apply_project(self, path, data, base, recovered=False, unpacked=None):
+        clips, results, groups, relinked = unpacked or synco_project.unpack(data["clips"], base, self.locate_missing)
 
         def track_id(tid):
             group, *rest = tid.rsplit("|", 3)
@@ -1360,14 +1420,20 @@ class SyncoApp(QMainWindow):
         if not path or not self.maybe_save():
             return False
         path = Path(path).absolute()
-        try:
-            self.apply_project(path, synco_project.read(path), path.parent)
-        except (OSError, KeyError, ValueError, TypeError) as exc:
-            QMessageBox.warning(self, "Open project", str(exc))
-            return False
-        self.clear_autosave()
-        self.remember()
-        return True
+        def read():
+            self.report_progress(0, 1, "Reading project - " + path.name)
+            def reading(n, total, item):
+                self.report_progress(n / max(total, 1), 2, f"{item} ({n} of {total} bytes)")
+            data = synco_project.read(path, reading)
+            return data, self.unpack_project(data, path.parent)
+
+        def opened(result):
+            data, unpacked = result
+            self.apply_project(path, data, path.parent, unpacked=unpacked)
+            self.clear_autosave()
+            self.remember()
+
+        return self.wait_for_worker("Opening project…", read, opened)
 
     def autosave_path(self):
         folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Synco" / "autosave"
@@ -1386,32 +1452,46 @@ class SyncoApp(QMainWindow):
             self.status.setText(str(exc))
 
     def autosave(self):
-        if not self.modified or self.loading:
+        if self.busy or not self.modified or self.loading:
             return
         path = self.autosave_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            base = self.project_path.parent if self.project_path else path.parent
-            data = self.project_data(base)
-            data["project"] = str(self.project_path) if self.project_path else None
-            synco_project.write(path, data)
-            self.active_autosave = path
-        except (OSError, ValueError, TypeError) as exc:
-            self.status.setText(f"Autosave failed: {exc}")
+        base = self.project_path.parent if self.project_path else path.parent
+        data = self.project_data()
+        data["project"] = str(self.project_path) if self.project_path else None
+        self.write_project(path, base, data, lambda _: setattr(self, "active_autosave", path))
 
     def offer_recovery(self):
-        for path in sorted(self.autosave_path().parent.glob("*.synco.autosave"),
-                           key=lambda p: p.stat().st_mtime, reverse=True):
+        folder = self.autosave_path().parent
+        def candidates():
+            files = sorted(folder.glob("*.synco.autosave"), key=lambda p: p.stat().st_mtime, reverse=True)
+            found = []
+            for n, path in enumerate(files):
+                self.report_progress(n, len(files), "Checking recovery - " + path.name)
+                try:
+                    data = synco_project.read(path)
+                    project = Path(data["project"]) if data.get("project") else None
+                    if not project or not project.exists() or project.stat().st_mtime_ns < path.stat().st_mtime_ns:
+                        found.append((path, project, data))
+                except (OSError, KeyError, TypeError, ValueError) as exc:
+                    logging.warning("Recovery failed for %s: %s", path, exc)
+            self.report_progress(len(files), len(files), "Checked recovery files")
+            return found
+
+        found = []
+        if not self.wait_for_worker("Checking recovery files…", candidates, found.extend):
+            return
+        if not found:
+            self.status.setText(IDLE_HINT)
+        for path, project, data in found:
             try:
-                data = synco_project.read(path)
-                project = Path(data["project"]) if data.get("project") else None
-                if project and project.exists() and project.stat().st_mtime_ns >= path.stat().st_mtime_ns:
-                    continue
                 name = project.name if project else "Untitled"
                 answer = QMessageBox.question(self, "Recover project", f"Recover autosaved changes to {name}?",
                                               QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
                 if answer == QMessageBox.Yes:
-                    self.apply_project(project, data, project.parent if project else path.parent, True)
+                    base = project.parent if project else path.parent
+                    if not self.wait_for_worker("Opening recovery…", lambda: self.unpack_project(data, base),
+                            lambda unpacked: self.apply_project(project, data, base, True, unpacked)):
+                        break
                     self.active_autosave = path
                     if project:
                         self.remember()
@@ -1483,7 +1563,7 @@ class SyncoApp(QMainWindow):
         self.search = QLineEdit()
         self.search.setAcceptDrops(False)
         self.search.setAccessibleName("Search media")
-        self.search.setPlaceholderText("Search name or folder")
+        self.search.setPlaceholderText("Search name or device")
         self.search.setClearButtonEnabled(True)
         self.search.setFixedWidth(220)
         self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
@@ -1527,7 +1607,7 @@ class SyncoApp(QMainWindow):
         title = QLabel("Drop camera folders and the recorder audio here")
         title.setObjectName("heading")
         box.addWidget(title, 0, Qt.AlignCenter)
-        rule = QLabel("Add one folder per camera. Clips in that folder share a camera lane.")
+        rule = QLabel("Drop a folder with your camera and recorder files.")
         rule.setObjectName("secondary")
         box.addWidget(rule, 0, Qt.AlignCenter)
         actions = QHBoxLayout()
@@ -1870,6 +1950,17 @@ class SyncoApp(QMainWindow):
         menu = QMenu(self)
         remove = menu.addAction("Remove")
         remove.setEnabled(not self.busy)
+        device = menu.addMenu("Move to device")
+        device.setObjectName("moveDevice")
+        device.setEnabled(not self.busy and not self.results)
+        for group, label in synco_core.device_labels(i["group"] for i in self.clips.values()).items():
+            device.addAction(label, lambda checked=False, g=group: self.move_to_device(self.selected_keys(), g))
+        device.addSeparator()
+        def new_device():
+            name, ok = QInputDialog.getText(self, "New device", "Device name")
+            if ok and name.strip():
+                self.move_to_device(self.selected_keys(), name.strip())
+        device.addAction("New device…", new_device)
         reveal = menu.addAction("Reveal in Explorer")
         copy = menu.addAction("Copy path")
         action = menu.exec(pos)
@@ -1882,6 +1973,13 @@ class SyncoApp(QMainWindow):
             QApplication.clipboard().setText(path)
         menu.deleteLater()
 
+    def move_to_device(self, keys, group):
+        if isinstance(keys, str):
+            keys = [keys]
+        if keys and not self.results and not self.busy:
+            self.undo_stack.push(MoveDevice(self, keys, group))
+            self.update_controls()
+
     def reveal(self, path):
         subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
 
@@ -1890,7 +1988,7 @@ class SyncoApp(QMainWindow):
         self.placeholder.setVisible(not self.clips)
         self.update_auto_fps()
         self.refresh_plan()
-        synced = sum(r["start"] is not None for r in self.results or ())
+        synced = sum(r["start"] is not None and (r.get("placement") != "timestamp" or r.get("reference") or r.get("confidence") is not None) for r in self.results or ())
         groups = len({r["component"] for r in self.results or () if r.get("component") is not None})
         n = len(self.clips)
         self.counts.setText(f"{n} clip{'s' if n != 1 else ''}  |  {synced} synced  |  "
@@ -1951,9 +2049,15 @@ class SyncoApp(QMainWindow):
             return synco_cache.directory(folder.text().strip())
 
         def refresh_size():
-            size = synco_cache.trim(selected())
-            clear.setText(f"Clear cache ({size / 1e6:,.2f} MB)")
-            clear.setEnabled(size > 0)
+            cache_size(None)
+
+        def cache_size(limit):
+            directory = selected()
+            def finished(size):
+                clear.setText(f"Clear cache ({size / 1e6:,.2f} MB)")
+                clear.setEnabled(size > 0)
+            self.wait_for_worker("Cache maintenance…", lambda: synco_cache.trim(
+                directory, limit, self.report_progress), finished)
 
         def choose():
             chosen = QFileDialog.getExistingDirectory(dialog, "Cache folder", str(selected()))
@@ -1962,8 +2066,7 @@ class SyncoApp(QMainWindow):
                 refresh_size()
 
         def empty():
-            synco_cache.trim(selected(), 0)
-            refresh_size()
+            cache_size(0)
 
         browse.clicked.connect(choose)
         clear.clicked.connect(empty)
@@ -2003,7 +2106,7 @@ class SyncoApp(QMainWindow):
             self.settings.setValue("minShot", minimum.value())
             self.settings.setValue("maxShot", maximum.value())
             self.refresh_cut()
-            synco_cache.trim(selected(), round(limit.value() * 1e9))
+            cache_size(round(limit.value() * 1e9))
 
     def update_controls(self):
         for widget in (self.add_files_button, self.add_folder_button, self.card_files,
@@ -2028,13 +2131,55 @@ class SyncoApp(QMainWindow):
         self.cancel_button.setVisible(self.busy)
         self.cancel_button.setEnabled(self.busy and self.cancellable)
 
+    def wait_for_worker(self, label, work, apply):
+        if self.busy:
+            return False
+        loop = QEventLoop(self)
+        complete = False
+        def finished(result):
+            nonlocal complete
+            apply(result)
+            complete = True
+        self.signals.finished.connect(loop.quit)
+        try:
+            self.start_worker(label, work, finished, True)
+            loop.exec()
+        finally:
+            self.signals.finished.disconnect(loop.quit)
+            loop.deleteLater()
+        return complete
+
     def start_worker(self, label, work, done, cancellable=False):
         if self.busy:
             return
+        self.pause()
         self.busy, self.cancellable, self.on_success = True, cancellable, done
         self.cancel_event.clear()
         self.status.setText(label)
-        self.progress.setRange(0, 0)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.op_started = time.monotonic()
+        self.progress_snapshot = (0, 1, label)
+        self.progress_lines = []
+        self.log_progress = label.startswith(("Export", "Merging", "Rendering"))
+        self.last_line = None
+        self.progress_timer.start()
+        self.progress_dialog = None
+        if label.startswith(("Export", "Merging", "Rendering", "Cache", "Opening", "Saving")):
+            dialog = self.progress_dialog = QDialog(QApplication.activeModalWidget() or self)
+            dialog.setWindowTitle(label.rstrip("…"))
+            layout = QVBoxLayout(dialog)
+            self.op_bar = QProgressBar()
+            self.op_lines = QPlainTextEdit()
+            self.op_lines.setReadOnly(True)
+            self.op_status = QLabel(label)
+            layout.addWidget(self.op_status)
+            layout.addWidget(self.op_bar)
+            layout.addWidget(self.op_lines)
+            layout.addWidget(button("Cancel", self.cancel_event.set))
+            dialog.rejected.connect(self.cancel_event.set)
+            dialog.resize(510, 240)
+            dialog.show()
         self.update_controls()
 
         def run():
@@ -2052,15 +2197,41 @@ class SyncoApp(QMainWindow):
     def report_progress(self, done, total, message):
         if self.cancel_event.is_set():
             raise Cancelled()
-        self.signals.progress.emit(done, total, message)
+        with self.progress_lock:
+            self.progress_snapshot = done, total, message
+            if self.log_progress and message != self.last_line:
+                self.progress_lines.append(message)
+                self.last_line = message
+
+    def flush_progress(self):
+        with self.progress_lock:
+            snapshot = self.progress_snapshot
+            lines, self.progress_lines = self.progress_lines, []
+        self.signals.progress.emit(*snapshot)
+        if lines and self.progress_dialog:
+            self.op_lines.appendPlainText("\n".join(lines))
 
     def on_progress(self, done, total, message):
-        self.progress.setRange(0, max(1, total))
-        self.progress.setValue(done)
-        self.status.setText(message)
+        value = round(10000 * done / total) if total else 10000
+        self.progress.setRange(0, 10000)
+        self.progress.setValue(value)
+        elapsed = time.monotonic() - self.op_started
+        eta = f"{elapsed * (total - done) / done:.0f}s" if done else "calculating"
+        counter = "" if re.search(r"\(\d+ of \d+\)", message) else f" ({done:g} of {total:g})"
+        self.status.setText(f"{message}{counter}  ·  Elapsed {elapsed:.0f}s  ·  ETA {eta}")
+        if self.progress_dialog:
+            self.op_bar.setRange(0, 10000)
+            self.op_bar.setValue(value)
+            self.op_status.setText(self.status.text())
 
     def worker_finished(self, result, error):
+        self.progress_timer.stop()
+        self.flush_progress()
         self.busy = False
+        if self.progress_dialog:
+            self.progress_dialog.hide()
+            self.progress_dialog.deleteLater()
+            self.progress_dialog = None
         if self.closing:
             self.close()
             return
@@ -2091,50 +2262,12 @@ class SyncoApp(QMainWindow):
             self.add_media([folder])
 
     def add_media(self, paths, folder=None):
-        seen = set(self.clips)
-
-        def candidates(failures):
-            for entry in ([folder] if folder is not None else paths):
-                path = Path(entry)
-                if path.is_dir():
-                    group = os.path.abspath(path)
-                    for directory, _, names in os.walk(path, onerror=lambda e: failures.append(last_error(e))):
-                        for name in sorted(names, key=str.casefold):
-                            yield Path(directory) / name, group
-                else:
-                    yield path, os.path.abspath(path.parent)
-
+        inputs = [folder] if folder is not None else list(paths)
+        existing = list(self.clips.values())
         def work():
-            added, failures = [], []
-            pending = []
-            for path, group in candidates(failures):
-                if self.cancel_event.is_set():
-                    raise Cancelled()
-                if path.suffix.lower() not in synco_core.MEDIA_EXTS:
-                    continue
-                try:
-                    path = Path(os.path.abspath(path))
-                except Exception as exc:
-                    failures.append(f"{path.name}: {last_error(exc)}")
-                    continue
-                key = os.path.normcase(str(path))
-                if key in seen:
-                    continue
-                seen.add(key)
-                pending.append((key, path, group))
-            for index, (key, path, group) in enumerate(pending):
-                self.report_progress(index, len(pending), f"Reading {path.name}")
-                try:
-                    info = synco_core.probe(str(path))
-                except Exception as exc:
-                    detail = last_error(exc).removeprefix(f"{path}: ")
-                    failures.append(f"{path.name}: {detail}")
-                    info = dict(path=str(path), error=detail)
-                info["group"] = group
-                added.append((key, info))
-            return added, failures
-
-        self.start_worker("Reading media…", work, self.media_added, cancellable=True)
+            added, failures = tools.read_media(map(os.path.abspath, inputs), existing, self.report_progress)
+            return [(key_for(i["path"]), i) for i in added], failures
+        self.start_worker("Scanning files…", work, self.media_added, True)
 
     def media_added(self, outcome):
         added, failures = outcome
@@ -2148,10 +2281,15 @@ class SyncoApp(QMainWindow):
             self.clips.update(added)
             self.refresh()
         summary = f"Added {len(added)} clip(s)." if added else "No new media added."
+        if added:
+            devices = {i["group"] for i in self.clips.values() if "error" not in i}
+            cameras = len({i["group"] for i in self.clips.values() if i.get("has_video")})
+            summary += f" Detected {cameras} cameras and {len(devices) - cameras} audio devices."
         if failures:
-            summary = failures[0]
+            error = failures[0]
             if len(failures) > 1:
-                summary += f" ... and {len(failures) - 1} more"
+                error += f" ... and {len(failures) - 1} more"
+            summary = summary + " " + error if any("error" not in i for _, i in added) else error
         self.status.setText(summary)
 
     def confirm_discard(self, closing=False):
@@ -2208,8 +2346,10 @@ class SyncoApp(QMainWindow):
             self.status.setText(IDLE_HINT)
 
     def sync(self):
-        groups = {info["path"]: info["group"] for info in self.clips.values()}
+        groups = {info["path"]: info["group"] for info in sorted(self.clips.values(), key=synco_core.record_order)}
         options = synco_cache.preferences(self.settings)
+        options["place_unmatched"] = self.place_unmatched.isChecked()
+        options["detailed_progress"] = True
         self.start_worker("Syncing clips…", lambda: synco_core.sync(groups, progress=self.report_progress,
                                                                     groups=groups, **options),
                           self.sync_finished, cancellable=True)
@@ -2223,7 +2363,7 @@ class SyncoApp(QMainWindow):
         self.export_formats = []
         for r in results:
             key = key_for(r["path"])
-            self.clips[key] = dict(r.get("info") or self.clips.get(key, {}), path=r["path"], group=r["group"])
+            self.clips[key] = {**self.clips.get(key, {}), **r.get("info", {}), "path": r["path"], "group": r["group"]}
         self.refresh()
         count = sum(r["start"] is not None for r in results)
         groups = {r["component"] for r in results if r.get("component") is not None}
@@ -2242,6 +2382,9 @@ class SyncoApp(QMainWindow):
                 status += f". The {chains} recorder blocks are laid end to end."
         else:
             status += "."
+        if any(r.get("placement") in ("order", "timestamp") for r in results):
+            audio = sum(r.get("reference", False) or r.get("confidence") is not None for r in results)
+            status = f"Synced {audio} of {len(results)} clips. {count} placed on the timeline."
         if not count:
             status = NO_POSITION
         self.status.setText(status)
@@ -2257,9 +2400,12 @@ class SyncoApp(QMainWindow):
         self.fps.setItemText(0, label)
 
     def refresh_cut(self):
-        options = tools.preferences(self.settings)
-        self.timeline.cut = (tools.rough_cut(self.results or [], self.rate, options["min_shot"], options["max_shot"])
-                             if self.show_cut.isChecked() else [])
+        self.timeline.cut = []
+        if self.show_cut.isChecked() and self.results and not self.busy:
+            options = tools.preferences(self.settings)
+            self.wait_for_worker("Planning rough cut…", lambda: tools.rough_cut(
+                self.results, self.rate, options["min_shot"], options["max_shot"], progress=self.report_progress),
+                lambda shots: setattr(self.timeline, "cut", shots))
         self.timeline.viewport().update()
 
     def deliverable_options(self, title, option):
@@ -2303,13 +2449,12 @@ class SyncoApp(QMainWindow):
         if pdf is None:
             return
         sequence = self.sequence.text() or tools.DEFAULT_SEQUENCE
-        try:
-            paths = tools.export_report(self.results, directory, self.project_name or sequence, self.sequence_fps(),
-                                        self.export_formats, sequence=sequence, pdf=pdf,
-                                        versioned=tools.preferences(self.settings)["versioned"])
-            self.status.setText("Exported " + ", ".join(map(str, paths)))
-        except (ValueError, RuntimeError, OSError) as exc:
-            QMessageBox.warning(self, "Export report", str(exc))
+        opts = dict(sequence=sequence, pdf=pdf, versioned=tools.preferences(self.settings)["versioned"],
+                    progress=self.report_progress)
+        project, fps = self.project_name or sequence, self.sequence_fps()
+        self.start_worker("Rendering report…", lambda: tools.export_report(
+            self.results, directory, project, fps, self.export_formats, **opts),
+            lambda paths: self.status.setText("Exported " + ", ".join(map(str, paths))), True)
 
     def batch(self):
         source = QFileDialog.getExistingDirectory(self, "Choose the folder containing job folders")
@@ -2338,9 +2483,6 @@ class SyncoApp(QMainWindow):
                 table.insertRow(rows[name])
                 table.setItem(rows[name], 0, QTableWidgetItem(name))
             table.setItem(rows[name], 1, QTableWidgetItem(state))
-        for p in sorted(Path(source).iterdir()):
-            if p.is_dir() and p.name not in ("_done", "_failed") and p.resolve() != Path(output).resolve():
-                update(p.name, "Queued")
         def start():
             formats = [fmt for fmt, check in checks.items() if check.isChecked()]
             if not formats:
@@ -2348,30 +2490,17 @@ class SyncoApp(QMainWindow):
             launch.setEnabled(False)
             for check in checks.values():
                 check.setEnabled(False)
-            # A separate process owns the offscreen Qt report renderer on its main thread.
-            args = [sys.executable, "-u", str(Path(synco_core.__file__)), "--batch", source, "--out", output]
-            for fmt in formats:
-                args.extend(["--format", fmt])
-            if not tools.preferences(self.settings)["versioned"]:
-                args.append("--legacy-names")
+            options = tools.preferences(self.settings)
+            options["place_unmatched"] = self.place_unmatched.isChecked()
             def work():
-                with tempfile.TemporaryFile() as errors, subprocess.Popen(
-                        args, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
-                        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
-                    for line in proc.stdout:
-                        name, separator, state = line.rstrip().partition("\t")
-                        if separator:
-                            self.signals.job.emit(name, state)
-                    code = proc.wait()
-                    errors.seek(0)
-                    if code and (detail := errors.read().decode("utf-8", errors="replace").strip()):
-                        raise RuntimeError(detail)
-                    return code
-            self.start_worker("Processing batch…", work, lambda code: self.status.setText(
-                              "Batch finished with failed jobs" if code else "Batch finished"))
+                return tools.run_jobs(source, output, formats, options=options, stop=self.cancel_event,
+                                      progress=self.report_progress, status=self.signals.job.emit)
+            def done(states):
+                self.status.setText("Batch finished with failed jobs" if "Failed" in states.values() else "Batch finished")
+            self.start_worker("Processing batch…", work, done, True)
         launch = button("Run batch", start, primary=True)
         layout.addWidget(launch)
+        layout.addWidget(button("Cancel", self.cancel_event.set))
         self.signals.job.connect(update)
         dialog.exec()
         self.signals.job.disconnect(update)
@@ -2444,11 +2573,11 @@ class SyncoApp(QMainWindow):
             return
 
         def work():
-            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            with synco_core.export_staging(path.parent) as temp:
                 extensions = [synco_core.EXPORTERS[t][0][1:] for t in formats]
                 if automatic or rough:
                     entries = tools.sequence_entries(results, temp, sequence, fps, extensions, rough=rough,
-                                names=names, skip=skip, drift_fix=drift_fix,
+                                names=names, skip=skip, drift_fix=drift_fix, progress=self.report_progress,
                                 min_shot=options["min_shot"], max_shot=options["max_shot"])
                     if automatic:
                         return tools.publish(path.parent, entries, project or sequence, True)
@@ -2457,10 +2586,14 @@ class SyncoApp(QMainWindow):
                     synco_core._publish_files([e[0] for e in entries], path.parent, set(existing), targets=dest)
                     return dest
                 files = []
-                for exporter, target in jobs:
+                for n, (exporter, target) in enumerate(jobs):
+                    self.report_progress(n, len(jobs), f"Exporting - {target.name}")
                     output = Path(temp) / target.name
+                    def step(k, total, item):
+                        self.report_progress(n + k / max(total, 1), len(jobs), f"{item} ({k} of {total})")
                     files.extend(exporter(results, output, fps, seq_name=sequence, names=names,
-                                          skip=skip, drift_fix=drift_fix) or [output])
+                                          skip=skip, drift_fix=drift_fix, progress=step) or [output])
+                self.report_progress(len(jobs), len(jobs), f"Exported - {target.name}")
                 synco_core._publish_files(files, path.parent, set(existing))
                 return [path.parent / p.name for p in files]
 
@@ -2482,10 +2615,41 @@ class SyncoApp(QMainWindow):
             if box.clickedButton() == show:
                 self.reveal(str(files[0]))
 
-        self.start_worker("Exporting sequence…", work, finished)
+        self.start_worker("Exporting sequence…", work, finished, True)
 
 
-def report_image(results, fps):
+def report_image(results, fps, heartbeat=None):
+    if threading.current_thread() is not threading.main_thread():
+        # QWidget rendering belongs to the Qt main thread in the renderer process.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            clips = {r["path"]: dict(r["info"], path=r["path"], group=r.get("group", "")) for r in results}
+            data = dict(format="synco-project", version=1, fps=fps,
+                        clips=synco_project.pack(clips, results, root))
+            synco_project.write(root / "report.json", data)
+            cmd = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                cmd.append(__file__)
+            with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                    [*cmd, "--render-report-image", str(root)], stderr=errors,
+                    env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                try:
+                    while proc.poll() is None:
+                        if heartbeat:
+                            heartbeat()
+                        try:
+                            proc.wait(.15)
+                        except subprocess.TimeoutExpired:
+                            pass
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                if proc.returncode:
+                    errors.seek(0)
+                    raise RuntimeError(errors.read().decode(errors="replace") or "Report renderer failed")
+            return (root / "timeline.png").read_bytes()
     from PySide6.QtCore import QBuffer, QIODevice
     app = QApplication.instance()
     if app is None:
@@ -2546,6 +2710,12 @@ def wedding_demo():
 
 def main():
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--render-report-image":
+        root = Path(args[1])
+        data = synco_project.read(root / "report.json")
+        _, results, _, _ = synco_project.unpack(data["clips"], root, lambda _: None)
+        (root / "timeline.png").write_bytes(report_image(results or [], data["fps"]))
+        return 0
     demo = args[:1] == ["--demo-screenshot"]
     if demo:
         if len(args) != 2:

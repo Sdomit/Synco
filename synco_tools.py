@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import base64
 import json
@@ -51,6 +52,7 @@ def output_name(directory, project, kind, name, ext, version=1):
 def publish(directory, entries, project, versioned):
     # Entries are (temporary file, type, logical name, legacy filename).
     directory = Path(directory)
+    core.check_output_directory(directory)
     sources = [src for src, *_ in entries]
     version = 1
     while True:
@@ -63,7 +65,7 @@ def publish(directory, entries, project, versioned):
                 core._publish_files(sources, directory, False, targets=targets)
                 return targets
             except FileExistsError:
-                if not versioned:
+                if not versioned or not any(os.path.lexists(target) for target in targets):
                     raise
         version += 1
 
@@ -77,7 +79,7 @@ def preferences(settings=None):
                 max_shot=settings.value("maxShot", 12., type=float))
 
 
-def rough_cut(results, fps, min_shot=3, max_shot=12, *, skip=None, drift_fix=True):
+def rough_cut(results, fps, min_shot=3, max_shot=12, *, skip=None, drift_fix=True, progress=None):
     rate = core._snap_rate(fps).fps
     minimum, maximum = math.ceil(min_shot * rate), math.floor(max_shot * rate)
     if minimum < 1 or maximum < minimum:
@@ -85,7 +87,7 @@ def rough_cut(results, fps, min_shot=3, max_shot=12, *, skip=None, drift_fix=Tru
     cameras = [c for t in core.build_tracks(results, rate, drift_fix=drift_fix)
                if t["kind"] == "video" and t["id"] not in (skip or ())
                for c in t["clips"] if c["end"] > c["start"]]
-    cameras.sort(key=lambda c: (c["start"], c["result"]["path"]))
+    cameras.sort(key=lambda c: (c["start"], core.record_order(c["result"])))
     islands = []
     end = -1
     for c in cameras:
@@ -94,12 +96,21 @@ def rough_cut(results, fps, min_shot=3, max_shot=12, *, skip=None, drift_fix=Tru
         islands[-1].append(c)
         end = max(end, c["end"])
     shots = []
+    length = sum(max(c["end"] for c in island) - island[0]["start"] for island in islands)
+    done = 0
     for island in islands:
-        shots.extend(_cut_island(island, rate, minimum, maximum))
+        begin = island[0]["start"]
+        def advance(frame):
+            if progress:
+                progress(done + frame - begin, length, "Planning rough cut - " + Path(island[0]["result"]["path"]).name)
+        shots.extend(_cut_island(island, rate, minimum, maximum, advance))
+        done += max(c["end"] for c in island) - begin
+    if progress:
+        progress(length, length, "Rough cut ready")
     return shots
 
 
-def _cut_island(cameras, fps, minimum, maximum):
+def _cut_island(cameras, fps, minimum, maximum, advance):
     # Score candidate edits on a quarter-second grid plus exact coverage boundaries.
     # A large short-shot penalty allows complete coverage even for an isolated short take.
     boundaries = {c[k] for c in cameras for k in ("start", "end")}
@@ -131,6 +142,8 @@ def _cut_island(cameras, fps, minimum, maximum):
         levels.append((a, values, integral))
     active = {}
     for j in range(1, len(grid)):
+        if j % 32 == 1:
+            advance(int(grid[j]))
         left = np.searchsorted(grid, grid[j] - maximum)
         for i in ending.get(j, ()):
             active.pop(i)
@@ -185,13 +198,13 @@ def _clock(result):
     return 1 + (result.get("drift_ppm") or 0) / 1e6
 
 
-def _merge(camera, recorders, output, keep_camera, cancel, progress):
+def _merge_plan(camera, recorders):
     info = camera["info"]
-    timing = json.loads(core._run([core.FFPROBE, "-v", "error", "-select_streams", "V:0", "-show_entries",
-                                   "stream=start_time,duration:format=start_time", "-of", "json", camera["path"]]))
-    video = timing["streams"][0]
-    duration = core._number(video.get("duration")) or info["duration"]
-    delay = float(video.get("start_time", 0)) - float(timing["format"].get("start_time", 0))
+    if "container_start" not in info:
+        info = core.probe(camera["path"])
+    duration = info.get("video_duration") or info["duration"]
+    delay = (info.get("video_start") or 0) - (info.get("container_start") or 0)
+    frames = info.get("video_frames") or max(1, round(duration * (info.get("fps") or 1)))
     start, scale = camera["start"], _clock(camera)
     end = start + duration * scale
     pieces = []
@@ -202,6 +215,15 @@ def _merge(camera, recorders, output, keep_camera, cancel, progress):
         if hi > lo:
             pieces.append((r, lo, hi))
             cursor = hi
+    audio_frames = sum(round((hi-lo) / scale * frames / duration) for _, lo, hi in pieces)
+    return duration, delay, frames, pieces, audio_frames
+
+
+def _merge(camera, plan, output, keep_camera, cancel, progress):
+    info = camera["info"]
+    duration, delay, frames, pieces, audio_frames = plan
+    start, scale = camera["start"], _clock(camera)
+    processed = 0
     channels = max(((r["info"].get("audio_streams") or [r["info"]["channels"]])[0] for r, _, _ in pieces), default=2)
     # One camera second spans scale reference seconds. For each recorder slice,
     # swresample generates R * recorder_scale / camera_scale samples per source
@@ -229,10 +251,14 @@ def _merge(camera, recorders, output, keep_camera, cancel, progress):
             args = ["-ss", f"{(lo-r['start'])/clock:.9f}", "-t", f"{(hi-lo)/clock:.9f}", "-i", r["path"],
                     "-map", "0:a:0", "-ac", str(channels)]
             args += ["-af", ",".join(filters)] if filters else ["-ar", str(rate)]
+            units = round((hi-lo) / scale * frames / duration)
             def reading():
-                if progress:
-                    progress(min(.8, .8 * pcm.tell() / (duration * rate * stride)), f"Reading {Path(r['path']).name}")
+                samples = max(0, pcm.tell() / stride - first)
+                progress(processed + min(units, round(samples * frames / (duration * rate))),
+                         f"Reading audio - {Path(r['path']).name}")
+            reading()
             _ffmpeg([*args, "-f", "s24le", "-"], cancel, pcm, reading)
+            processed += units
             pcm.truncate(min(pcm.tell(), last * stride))
         pcm.truncate(round(duration*rate)*stride)
     args = ["-itsoffset", f"{-delay:.9f}", "-i", camera["path"], "-f", "s24le", "-ar", str(rate),
@@ -243,38 +269,72 @@ def _merge(camera, recorders, output, keep_camera, cancel, progress):
     args += ["-c:a", "aac", "-b:a", "320k"] if output.suffix == ".mp4" else ["-c:a", "pcm_s24le"]
     if info.get("timecode"):
         args += ["-timecode", info["timecode"]]
-    if progress:
-        progress(.8, f"Copying video from {Path(camera['path']).name}")
-    _ffmpeg([*args, output], cancel)
+    progress(audio_frames, f"Copying video - {Path(camera['path']).name}")
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            [core.FFMPEG, "-nostdin", "-v", "error", "-stats_period", "0.1", "-progress", "pipe:1", *args, output],
+            stdout=subprocess.PIPE, stderr=errors, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        written = [0]
+        def read_frames():
+            for line in proc.stdout:
+                if line.startswith(b"frame="):
+                    written[0] = int(line.partition(b"=")[2])
+        reader = threading.Thread(target=read_frames, daemon=True)
+        reader.start()
+        try:
+            while proc.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("Merge cancelled")
+                if progress:
+                    progress(audio_frames + min(frames, written[0]), f"Writing video - {Path(camera['path']).name}")
+                try:
+                    proc.wait(.1)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            reader.join()
+        if proc.returncode:
+            errors.seek(0)
+            raise RuntimeError(errors.read().decode(errors="replace").strip() or "FFmpeg failed")
 
 
 def merge_clips(results, out_dir, *, keep_camera=False, project=DEFAULT_SEQUENCE, versioned=False,
                 progress=None, cancel=None):
     directory = Path(out_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    placed = [r for r in results if r.get("start") is not None]
+    core.check_output_directory(directory, create=True)
+    placed = sorted((r for r in results if r.get("start") is not None), key=core.record_order)
     cameras = [r for r in placed if r["info"].get("has_video")]
     recorders = sorted((r for r in placed if not r["info"].get("has_video") and r["info"].get("has_audio")),
-                       key=lambda r: (r["start"], r["path"]))
+                       key=lambda r: (r["start"], core.record_order(r)))
     if not cameras:
         raise ValueError("No synced camera clips")
-    with tempfile.TemporaryDirectory(dir=directory) as temp:
+    with core.export_staging(directory) as temp:
         entries = []
         used = set()
-        for i, c in enumerate(cameras):
+        plans = []
+        for camera in cameras:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("Merge cancelled")
+            plans.append(_merge_plan(camera, recorders))
+        total = sum(frames + audio for _, _, frames, _, audio in plans)
+        done = 0
+        for i, (c, plan) in enumerate(zip(cameras, plans)):
             source = Path(c["path"])
             name = unique_name(source.stem, used)
-            def update(fraction, message):
+            def update(units, message):
                 if progress:
-                    progress(round((i + fraction)*1000), len(cameras)*1000, message)
+                    progress(done + units, total, f"{message} ({i+1} of {len(cameras)})")
             update(0, f"Merging {source.name}")
             ext = ".mp4" if source.suffix.lower() == ".mp4" else ".mov"
             path = Path(temp) / f"{i}{ext}"
-            _merge(c, recorders, path, keep_camera, cancel, update)
+            _merge(c, plan, path, keep_camera, cancel, update)
+            done += plan[2] + plan[4]
             path.with_suffix(".pcm").unlink()
             entries.append((path, "merged", name, name + "_synced" + ext))
         if progress:
-            progress(len(cameras), len(cameras), "Merged clips ready")
+            progress(done, total, "Merged clips ready")
         if cancel is not None and cancel.is_set():
             raise InterruptedError("Merge cancelled")
         return publish(directory, entries, project, versioned)
@@ -285,7 +345,7 @@ def _report_html(results, project, fps, formats, png):
     by_camera = {}
     groups = {}
     placed = 0
-    for r in results:
+    for r in sorted(results, key=core.record_order):
         info = r["info"]
         start = r.get("start")
         confidence = r.get("confidence")
@@ -303,6 +363,9 @@ def _report_html(results, project, fps, formats, png):
             severity = 1 if weak else 2
             status = ("Manual" if r.get("manual") else "Reference" if r.get("reference") else
                       "Weak match" if weak else "Synced")
+            if r.get("placement") in ("clock", "order", "timestamp"):
+                status = core.placement_status(r)
+                severity = 1
         tc = "—" if start is None else core._edl_time(round(start*rate.fps), rate.timebase, 0)
         drift = r.get("drift_ppm")
         row = (Path(r["path"]).name, tc, info.get("timecode") or "—", f"{info.get('duration', 0):.3f} s",
@@ -322,25 +385,32 @@ td,th{text-align:left;padding:.45em;border-bottom:1px solid #8795a5}img{width:10
     for n, clock in sorted(groups.items()):
         parts.append(f'<p>Group {n+1} · {clock}</p>')
     parts.append(f'<img width="720" alt="Sync timeline" src="data:image/png;base64,{base64.b64encode(png).decode()}">')
-    for (severity, group), rows in sorted(by_camera.items()):
+    for (severity, group), rows in sorted(by_camera.items(), key=lambda entry: entry[0][0]):
         label = escape(Path(group).name or group)
         parts.append(f'<h2>{label} · {("Problem clips", "Review", "Placed")[severity]}</h2><table><thead><tr>')
         parts.extend(f"<th>{s}</th>" for s in ("Clip", "Start TC", "Source TC", "Duration", "Confidence", "Drift", "Status"))
         parts.append("</tr></thead><tbody>")
-        for row in sorted(rows):
+        for row in rows:
             parts.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>")
         parts.append("</tbody></table>")
     return "".join(parts) + "</body></html>"
 
 
-def report_entries(results, temp, project, name, fps, formats, pdf=False):
+def report_entries(results, temp, project, name, fps, formats, pdf=False, progress=None):
+    total = 2 + int(pdf)
+    def update(n, item):
+        if progress:
+            progress(n, total, f"Rendering report - {item}")
+    update(0, "timeline")
     from synco_app import report_image
-    png = report_image(results, fps)
+    png = report_image(results, fps, lambda: update(0, "timeline"))
+    update(1, "HTML")
     html = _report_html(results, project, fps, formats, png)
     path = Path(temp) / "report.html"
     path.write_text(html, encoding="utf-8")
     entries = [(path, "report", name, legacy_name(name) + "_report.html")]
     if pdf:
+        update(2, "PDF")
         from PySide6.QtGui import QTextDocument
         from PySide6.QtPrintSupport import QPrinter
         printer = QPrinter(QPrinter.HighResolution)
@@ -353,19 +423,22 @@ def report_entries(results, temp, project, name, fps, formats, pdf=False):
         if not path.is_file() or not path.stat().st_size:
             raise OSError("PDF printing failed")
         entries.append((path, "report", name, legacy_name(name) + "_report.pdf"))
+    update(total, "finished")
     return entries
 
 
-def export_report(results, out_dir, project, fps, formats=(), *, sequence=None, pdf=False, versioned=True):
+def export_report(results, out_dir, project, fps, formats=(), *, sequence=None, pdf=False, versioned=True, progress=None):
     directory = Path(out_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as temp:
-        entries = report_entries(results, temp, project, sequence or project, fps, formats, pdf)
+    core.check_output_directory(directory, create=True)
+    with core.export_staging(directory) as temp:
+        entries = report_entries(results, temp, project, sequence or project, fps, formats, pdf, progress)
         return publish(directory, entries, project, versioned)
 
 
 def sequence_entries(results, temp, sequence, fps, formats, *, rough=False, min_shot=3, max_shot=12,
-                     names=None, skip=None, drift_fix=True):
+                     names=None, skip=None, drift_fix=True, progress=None):
+    total = len(formats) * (1 + int(rough))
+    done = 0
     entries = []
     for fmt in formats:
         ext, exporter = next(pair for pair in core.EXPORTERS.values() if pair[0] == "." + fmt)
@@ -373,30 +446,108 @@ def sequence_entries(results, temp, sequence, fps, formats, *, rough=False, min_
         for cut in ([False, True] if rough else [False]):
             label = sequence + (" Rough Cut" if cut else "")
             target = Path(temp) / (("cut" if cut else "sequence") + ext)
+            def stage(n, count, message, planning=False):
+                if progress:
+                    fraction = n / max(count, 1)
+                    if cut:
+                        fraction = (fraction + int(not planning)) / 2
+                    progress(done + fraction, total, f"{message} ({n:g} of {count:g})")
             if cut:
                 fix = drift_fix and fmt != "aaf"
-                shots = rough_cut(results, fps, min_shot, max_shot, skip=skip, drift_fix=fix)
-                files = core.export_cut(results, shots, target, fps, fmt, names=names, skip=skip, drift_fix=fix)
+                shots = rough_cut(results, fps, min_shot, max_shot, skip=skip, drift_fix=fix,
+                                  progress=lambda n, count, item: stage(n, count, item, True))
+                files = core.export_cut(results, shots, target, fps, fmt, names=names, skip=skip, drift_fix=fix, progress=stage)
             else:
-                files = exporter(results, target, fps, seq_name=sequence, names=names, skip=skip, drift_fix=drift_fix)
+                files = exporter(results, target, fps, seq_name=sequence, names=names, skip=skip, drift_fix=drift_fix, progress=stage)
             for p in files or [target]:
                 suffix = p.stem[len(target.stem):]
                 name = unique_name(label + suffix.replace("_", " "), used)
                 legacy = legacy_name(sequence) + (" Rough Cut" if cut else "") + suffix + ext
                 entries.append((p, "sync", name, legacy))
+            done += 1
+            if progress:
+                progress(done, total, f"Exported {label} - {target.name}")
     return entries
 
 
-def media_groups(inputs):
-    groups = {}
-    for entry in inputs:
-        if entry.is_dir():
-            for p in sorted(entry.rglob("*")):
-                if p.is_file() and p.suffix.lower() in core.MEDIA_EXTS:
-                    groups.setdefault(p, str(entry.absolute()))
+def scan_media(inputs, seen=(), progress=None, failures=None):
+    pending, seen = {}, set(seen)
+    inputs = list(map(Path, inputs))
+    def add(path, group):
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen and path.suffix.lower() in core.MEDIA_EXTS:
+            seen.add(key)
+            pending[path] = group
+    def failed(error):
+        if failures is not None:
+            failures.append(str(error))
         else:
-            groups.setdefault(entry, str(entry.absolute().parent))
-    return groups
+            raise error
+    for index, entry in enumerate(inputs):
+        if entry.is_dir():
+            for directory, _, names in os.walk(entry, onerror=failed):
+                for name in sorted(names, key=str.casefold):
+                    path = Path(directory) / name
+                    parts = path.relative_to(entry).parts
+                    group = None
+                    if len(parts) > 1:
+                        group = entry.absolute()
+                        if parts[0].upper() not in ("DCIM", "PRIVATE", "CONTENTS", "CARD"):
+                            group /= parts[0]
+                    add(path, str(group) if group else None)
+                if progress:
+                    progress(0, len(inputs), f"Scanning {len(pending)} files - {Path(directory).name}")
+        else:
+            add(entry, None)
+            if progress:
+                progress(0, len(inputs), f"Scanning {len(pending)} files - {entry.name}")
+    return pending
+
+
+def read_media(inputs, existing=(), progress=None, scanned=None):
+    existing = list(existing)
+    failures = []
+    inputs = list(map(Path, inputs))
+    paths = scanned if scanned is not None else scan_media(inputs, (os.path.normcase(os.path.abspath(i["path"])) for i in existing), progress, failures)
+    added = []
+    def reading(job, waiting):
+        if progress:
+            progress(len(added), len(paths), f"Reading metadata - {job[0].name}")
+
+    def inspect(job):
+        path, group = job
+        try:
+            info = dict(core.probe(str(path)), path=str(path))
+        except Exception as exc:
+            detail = str(exc).strip().splitlines()[-1].removeprefix(f"{path}: ") if str(exc).strip() else "Unreadable media"
+            info = dict(path=str(path), error=detail)
+        if not group and not any(info.get(k) for k in ("container", "model", "make", "file_family")):
+            group = str(path.absolute().parent)
+        info.update(group=group, auto_device=not group)
+        return info
+
+    with core._AnalysisPool(min(len(paths) or 1, 8, os.cpu_count() or 1)) as pool:
+        for info in pool.ordered(inspect, paths.items(), reading):
+            if "error" in info:
+                failures.append(f"{Path(info['path']).name}: {info['error']}")
+            added.append(info)
+    groups = core.detect_devices([*existing, *added])
+    for info in added:
+        info["group"] = groups[info["path"]]
+    if progress:
+        progress(len(paths), len(paths), "Reading metadata - finished")
+    return added, failures
+
+
+def media_groups(inputs):
+    return _groups(read_media(inputs)[0])
+
+
+def _groups(infos):
+    grouped = {}
+    for info in infos:
+        grouped.setdefault(info["group"], []).append(info)
+    return {Path(i["path"]): group for group, files in grouped.items() for i in sorted(files, key=core.record_order)}
 
 
 def auto_fps(results):
@@ -419,12 +570,19 @@ def archive_path(root, name):
     return target
 
 
-def _job(job, output, observed, formats, project, fps, cache, options, rough, pdf, drift_fix, status):
-    inputs = [p for p in sorted(job.iterdir()) if p.is_dir() or p.suffix.lower() in core.MEDIA_EXTS]
-    groups = media_groups(inputs)
+def _job(job, output, observed, formats, project, fps, cache, options, rough, pdf, drift_fix, status, progress):
+    def stage(index):
+        def report(n, total, item):
+            progress(index + n / max(total, 1), 5, f"{item} ({n:g} of {total:g})")
+        return report
+    added, _ = read_media([job], progress=stage(0))
+    groups = _groups(added)
     status(job.name, "Syncing")
     try:
-        results = core.sync(groups, groups=groups, cache=cache, **(synco_cache.preferences() if cache else {}))
+        results = core.sync(groups, metadata=added, detailed_progress=True, progress=stage(1), groups=groups, cache=cache,
+                            place_unmatched=options.get("place_unmatched", True), **(synco_cache.preferences() if cache else {}))
+    except InterruptedError:
+        raise
     except Exception as exc:
         results = [dict(path=str(p), group=g, start=None, info={}, error=str(exc)) for p, g in groups.items()]
     rate = fps or auto_fps(results)
@@ -441,18 +599,21 @@ def _job(job, output, observed, formats, project, fps, cache, options, rough, pd
     for r in results:
         r["_probe_path"] = r["path"]
         r["path"] = str(archived / Path(r["path"]).relative_to(job))
-        r["group"] = str(archived / Path(r["group"]).relative_to(job))
+        if Path(r["group"]).is_relative_to(job):
+            r["group"] = str(archived / Path(r["group"]).relative_to(job))
     status(name, "Exporting")
-    output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output) as temp:
+    with core.export_staging(output) as temp:
         entries = []
         if placed:
             try:
                 entries = sequence_entries(results, temp, name, rate, formats, rough=rough, drift_fix=drift_fix,
-                                           min_shot=options["min_shot"], max_shot=options["max_shot"])
+                                           min_shot=options["min_shot"], max_shot=options["max_shot"], progress=stage(2))
+            except InterruptedError:
+                raise
             except Exception as exc:
                 errors.append(str(exc))
-        entries.extend(report_entries(results, temp, project, name, rate, formats if entries else [], pdf))
+        entries.extend(report_entries(results, temp, project, name, rate, formats if entries else [], pdf, stage(3)))
+        progress(4, 5, "Publishing - " + name)
         if snapshot(job) != observed:
             return "Growing"
         if errors and archived.parent.name != "_failed":
@@ -472,11 +633,12 @@ def _job(job, output, observed, formats, project, fps, cache, options, rough, pd
     log = archive_path(archived, "synco.log")
     lines = [f"{datetime.now().isoformat()} {state}", *errors, *map(str, files)]
     log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    progress(5, 5, state)
     return state
 
 
 def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=30, poll=2, stop=None,
-             status=None, project=None, fps=None, cache=True, rough=False, pdf=False, drift_fix=True, options=None):
+             status=None, project=None, fps=None, cache=True, rough=False, pdf=False, drift_fix=True, options=None, progress=None):
     root, output = Path(in_dir).resolve(), Path(out_dir).resolve()
     if not root.is_dir() or root == output:
         raise ValueError("Choose separate input and output folders")
@@ -484,6 +646,7 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
         raise ValueError("Output cannot be inside a job or archive")
     if output.name.casefold() in ("_done", "_failed") and output.parent == root:
         raise ValueError("Output cannot be an archive folder")
+    core.check_output_directory(output, create=True)
     stop = stop or threading.Event()
     status = status or (lambda job, state: print(f"{job}\t{state}", flush=True))
     options = preferences() if options is None else options
@@ -512,8 +675,20 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
                     observations[job] = stamp, now
                     continue
                 if now - observations[job][1] < stable_seconds:
+                    if progress:
+                        age = int(now - observations[job][1])
+                        progress(len(finished), len(finished) + len(jobs),
+                                 f"Waiting for stable files - {job.name} ({age} of {stable_seconds:g} seconds)")
                     continue
-                state = _job(job, output, stamp, formats, project, fps, cache, options, rough, pdf, drift_fix, status)
+                def advance(n, total, item):
+                    if stop.is_set():
+                        raise InterruptedError("Batch cancelled")
+                    if progress:
+                        count = len(finished) + (len(jobs) if watch else len(pending))
+                        progress(len(finished) + n / max(total, 1), count, f"{job.name} - {item}")
+                state = _job(job, output, stamp, formats, project, fps, cache, options, rough, pdf, drift_fix, status, advance)
+            except InterruptedError:
+                return finished
             except FileNotFoundError:
                 if job.exists():
                     observations.pop(job, None)
@@ -563,6 +738,7 @@ def main():
                         help="repeat or separate formats with commas")
     parser.add_argument("--force", action="store_true", help="overwrite existing export files")
     parser.add_argument("--fps", type=frame_rate)
+    parser.add_argument("--place-unmatched", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--no-cache", action="store_true", help="skip the analysis cache")
     parser.add_argument("--no-drift-fix", action="store_true", help="export at the recorded playback speed")
     parser.add_argument("inputs", nargs="*", metavar="FILE_OR_DIR", type=Path)
@@ -589,6 +765,7 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(f"Invalid input list: {exc}")
     options = preferences()
+    options["place_unmatched"] = args.place_unmatched
     if args.legacy_names:
         options["versioned"] = False
     requested = list(dict.fromkeys(args.format or ["xml"]))
@@ -598,7 +775,7 @@ def main():
         try:
             states = run_jobs(args.watch or args.batch, args.out, requested, watch=bool(args.watch),
                               project=args.project, fps=args.fps, cache=not args.no_cache, pdf=args.pdf,
-                              rough=args.rough_cut, drift_fix=not args.no_drift_fix, options=options)
+                              rough=args.rough_cut, drift_fix=not args.no_drift_fix, options=options, progress=progress)
         except KeyboardInterrupt:
             return 130
         except (OSError, RuntimeError, ValueError) as exc:
@@ -610,8 +787,6 @@ def main():
         parser.error("Use --out DIR for multiple timeline formats")
     sequence = args.sequence or (args.output.stem if args.output else DEFAULT_SEQUENCE)
     project = args.project or sequence
-    groups = media_groups(args.inputs)
-    paths = list(groups)
     output = args.output
     exporter = formats.get((args.format or [output.suffix[1:].lower() if output else "xml"])[0], core.export_xmeml)
 
@@ -625,33 +800,45 @@ def main():
                 parser.error("Output is also an input file")
         if os.path.lexists(target) and not args.force:
             parser.error("Output already exists (use --force to overwrite)")
-        if not target.parent.is_dir() or (exists and not os.access(target, os.W_OK)):
+        if not target.parent.is_dir():
             parser.error(f"Output path is not writable: {target}")
+        if exists and not os.access(target, os.W_OK):
+            raise PermissionError(f"Cannot write to {target.parent}: permission denied")
 
 
+    directory = args.out or (output.parent if output else args.merge_dir or Path.cwd())
     try:
+        core.check_output_directory(directory, create=output is None)
+        if args.merge_dir and args.merge_dir != directory:
+            core.check_output_directory(args.merge_dir, create=True)
+        scanned = scan_media(args.inputs, progress=progress)
+        paths = list(scanned)
         if output:
             validate(output)
-            if exporter is core.export_edl:
-                for target in core._existing_edls(output, groups):
-                    validate(target)
+
         if not paths:
             parser.exit(1, "No media found\n")
-        results = core.sync(paths, progress=progress, groups=groups, cache=not args.no_cache,
+        added, _ = read_media(args.inputs, progress=progress, scanned=scanned)
+        groups = _groups(added)
+        if output and exporter is core.export_edl:
+            for target in core._existing_edls(output, groups):
+                validate(target)
+        results = core.sync(groups, groups=groups, metadata=added, detailed_progress=True, progress=progress,
+                            cache=not args.no_cache, place_unmatched=args.place_unmatched,
                             **({} if args.no_cache else synco_cache.preferences()))
         read_failed = False
         print("Name\tGroup\tStart (s)\tConfidence\tStatus")
         for result in results:
             start, score = result["start"], result["confidence"]
             group = result["group"]
-            name = os.path.relpath(result["path"], group)
+            name = os.path.relpath(result["path"], group) if Path(group).is_absolute() else Path(result["path"]).name
             if "error" in result:
                 detail = result["error"].strip() or "Unknown read error"
                 status = f"error: {detail.splitlines()[-1]}"
                 print(f"{result['path']}: {status}", file=sys.stderr)
                 read_failed = True
             elif start is not None:
-                status = "synced"
+                status = core.placement_status(result)
             elif result["info"].get("has_audio") is False:
                 status = "no audio track"
             elif result.get("ambiguous"):
@@ -665,27 +852,27 @@ def main():
             parser.exit(2, "No synced clips to export\n")
         fps = args.fps or auto_fps(results)
         fix = not args.no_drift_fix
-        directory = args.out or (output.parent if output else args.merge_dir or Path.cwd())
-        directory.mkdir(parents=True, exist_ok=True)
         exported = []
         missing_timeline = bool((output or args.out) and not any(r["start"] is not None for r in results))
         report_only = missing_timeline and (args.report or args.pdf)
         if output and not report_only:
-            with tempfile.TemporaryDirectory(dir=directory) as temp:
+            with core.export_staging(directory) as temp:
                 staged = Path(temp) / output.name
-                files = exporter(results, staged, fps, seq_name=args.sequence or DEFAULT_SEQUENCE, drift_fix=fix) or [staged]
+                progress(0, 1, f"Exporting - {output.name}")
+                files = exporter(results, staged, fps, seq_name=args.sequence or DEFAULT_SEQUENCE, drift_fix=fix, progress=progress) or [staged]
                 for p in files:
                     validate(directory / p.name)
                 core._publish_files(files, directory, args.force)
+                progress(1, 1, f"Exported - {output.name}")
                 exported = [next(k for k, fn in formats.items() if fn is exporter)]
         if args.merge_dir:
             for p in merge_clips(results, args.merge_dir, project=project, versioned=options["versioned"],
                                  keep_camera=args.keep_camera_audio, progress=progress):
                 print(p)
-        with tempfile.TemporaryDirectory(dir=directory) as temp:
+        with core.export_staging(directory) as temp:
             entries = []
             if args.out and not report_only:
-                entries = sequence_entries(results, temp, sequence, fps, requested, rough=args.rough_cut,
+                entries = sequence_entries(results, temp, sequence, fps, requested, progress=progress, rough=args.rough_cut,
                                            drift_fix=fix, min_shot=options["min_shot"], max_shot=options["max_shot"])
                 exported = requested
             elif output and args.rough_cut and not report_only:
@@ -698,7 +885,7 @@ def main():
                     label = sequence + " Rough Cut" + p.stem[3:]
                     entries.append((p, "sync", label, legacy_name(label) + p.suffix))
             if args.report or args.pdf:
-                entries.extend(report_entries(results, temp, project, sequence, fps, exported, args.pdf))
+                entries.extend(report_entries(results, temp, project, sequence, fps, exported, args.pdf, progress))
             if entries:
                 for p in publish(directory, entries, project, options["versioned"]):
                     print(p)

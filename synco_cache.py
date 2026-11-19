@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import hashlib
 import json
 import os
 import re
-import tempfile
 from contextlib import suppress
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
@@ -22,7 +23,7 @@ if os.name == "nt":
     _basic_info.restype = wintypes.BOOL
 
 
-CACHE_VERSION = "1-band-energy-channel-choice-v1"
+CACHE_VERSION = "2-device-metadata"
 DEFAULT_LIMIT = 20_000_000_000
 _FILES = re.compile(r"([0-9a-f]{40})\.(?:json|audio\.npy|envelope\.npy|[\w-]+\.tmp)\Z")
 
@@ -91,17 +92,21 @@ def arrays(base, body):
 
 
 def _atomic(path, write):
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name.split(".")[0] + ".", suffix=".tmp")
+    # mkstemp can retry an ACL denial as a name collision on Windows.
+    temporary = path.with_name(f"{path.name.split('.')[0]}.{uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as output:
             write(output)
         os.replace(temporary, path)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
 
 
 def save(base, revision, info, mono, envelope):
     base.parent.mkdir(parents=True, exist_ok=True)
+    if info.get("creation_time"):
+        info = dict(info, creation_time=info["creation_time"].isoformat())
     body = dict(key=base.name, revision=revision, info=info)
     if mono is not None:
         for name, array in (("audio", mono), ("envelope", envelope)):
@@ -111,24 +116,37 @@ def save(base, revision, info, mono, envelope):
     _atomic(base.with_suffix(".json"), lambda out: out.write(data))
 
 
-def trim(folder, limit=None):
+def trim(folder, limit=None, progress=None):
     entries = {}
     total = 0
-    with suppress(OSError):
-        for path in folder.iterdir():
-            match = _FILES.fullmatch(path.name)
-            if match and path.is_file() and not path.is_symlink():
-                with suppress(OSError):
-                    stat = path.stat()
-                    total += stat.st_size
-                    entries.setdefault(match[1], []).append((path, stat.st_mtime_ns, stat.st_size))
+    try:
+        paths = list(folder.iterdir())
+    except OSError:
+        paths = []
+    for n, path in enumerate(paths):
+        if progress:
+            progress(n, len(paths) * (1 + (limit is not None)), "Checking cache - " + path.name)
+        match = _FILES.fullmatch(path.name)
+        if match and path.is_file() and not path.is_symlink():
+            with suppress(OSError):
+                stat = path.stat()
+                total += stat.st_size
+                entries.setdefault(match[1], []).append((path, stat.st_mtime_ns, stat.st_size))
+    remove = []
+    projected = total
     if limit is not None and total > limit:
-        # The manifest's modification time records the last successful read or write.
         for files in sorted(entries.values(), key=lambda files: max(t for _, t, _ in files)):
-            for path, _, size in files:
-                with suppress(OSError):
-                    path.unlink()
-                    total -= size
-            if total <= limit:
+            remove.extend(files)
+            projected -= sum(size for _, _, size in files)
+            if projected <= limit:
                 break
+    count = len(paths) + len(remove)
+    for n, (path, _, size) in enumerate(remove, len(paths)):
+        if progress:
+            progress(n, count, "Evicting - " + path.name)
+        with suppress(OSError):
+            path.unlink()
+            total -= size
+    if progress:
+        progress(count, count, "Cache ready")
     return total

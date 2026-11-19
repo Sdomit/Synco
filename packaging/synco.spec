@@ -16,7 +16,8 @@ if not ffdir:
         "Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.0.2-full_build/bin/ffmpeg.exe")
     ffdir = installed.parent if installed.is_file() else Path(shutil.which("ffmpeg") or installed).parent
 media_tools = [(str(Path(ffdir) / name), ".") for name in ("ffmpeg.exe", "ffprobe.exe")]
-data = [(str(root / "THIRD_PARTY_NOTICES.txt"), "."), (str(root / "resolve/Synco Sync.py"), "resolve"),
+data = [(str(root / "LICENSE"), "."), (str(root / "THIRD_PARTY_NOTICES.txt"), "."),
+        (str(root / "resolve/Synco Sync.py"), "resolve"),
         (str(root / "resolve/README.md"), "resolve")]
 data += collect_data_files("opentimelineio")
 for filename in ("LICENSE", "README.txt"):

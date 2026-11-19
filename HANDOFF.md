@@ -34,5 +34,5 @@ Real shoot test: run dist/Synco/Synco.exe, sync a wedding, export every format, 
 - Open questions: does Premiere pan mono outputchannelindex 1 hard left (X-10)? Does Premiere honour the Time Remap speed for drift?
 
 ## Resume prompt (paste into new chat)
-> Continue Synco in C:\Users\sarma\Documents\GitHub\synco. Read HANDOFF.md. Next: verify exports in Premiere/Resolve from a real shoot, fix what breaks, then commit.
+> Continue from the Synco repository checkout. Read HANDOFF.md. Next: verify exports in Premiere/Resolve from a real shoot, fix what breaks, then commit.
 > Send coding to Codex and review it; run all four test files before reporting.

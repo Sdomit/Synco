@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 import re
 import subprocess
@@ -55,7 +56,7 @@ def check_xml(path, plan):
             assert int(item.findtext("out")) == clip["out"]
 
 
-def check_fcp(path, plan, names, rate):
+def check_fcp(path, plan, names, rate, source_count):
     def seconds(value):
         assert re.fullmatch(r"-?\d+(?:/[1-9]\d*)?s", value), value
         return Fraction(value[:-1])
@@ -66,34 +67,33 @@ def check_fcp(path, plan, names, rate):
     fmt = xml.find(f"./resources/format[@id='{seq.get('format')}']")
     assert seconds(fmt.get("frameDuration")) == 1 / rate
     assets = {a.get("id"): a for a in xml.findall("resources/asset")}
-    by_lane = {}
-    for item in seq.findall("spine/gap/asset-clip"):
-        lane = int(item.get("lane"))
-        by_lane.setdefault(lane, []).append(item)
-    assert len(by_lane) == len(plan)
-    counters = {"audio": 0, "video": 0}
-    for track in plan:
-        kind = track["kind"]
-        counters[kind] += 1 if kind == "video" else -1
-        items = by_lane[counters[kind]]
-        got = []
-        for item, clip in zip(items, track["clips"], strict=True):
+    items = seq.findall("spine/gap/asset-clip")
+    assert len(xml.findall(".//asset-clip")) == len(items) == source_count
+    by_uri = {assets[i.get("ref")].find("media-rep").get("src"): i for i in items}
+    sound_lanes = {}
+    for index, track in enumerate(plan, 1):
+        name = names.get(track["id"], track["name"])
+        for clip in track["clips"]:
+            result = clip["result"]
+            item = by_uri[Path(result["path"]).as_uri()]
             asset = assets[item.get("ref")]
-            source = Path(clip["result"]["path"])
-            assert asset.find("media-rep").get("src") == source.as_uri()
-            start = seconds(item.get("offset")) * rate
-            end = start + seconds(item.get("duration")) * rate
-            got.append((asset.get("name"), start, end))
+            assert seconds(item.get("offset")) * rate == clip["start"]
+            assert seconds(item.get("duration")) * rate == clip["end"] - clip["start"]
             assert seconds(item.get("start")) == seconds(asset.get("start")) + clip["in"] / rate
-            assert item.get("srcEnable") == kind
-            name = names.get(track["id"], track["name"])
-            if kind == "audio":
-                active = item.findall("audio-channel-source[@active='1']")
-                assert len(active) == 1 and int(active[0].get("srcCh")) == track["channel"]
-                assert item.get("audioRole") == active[0].get("role") == "dialogue." + name
-            else:
-                assert item.get("videoRole") == name
-        assert got == expected(track)
+            video = result["info"]["has_video"]
+            assert asset.get("hasVideo") == str(int(video))
+            assert item.get("srcEnable") == ("all" if video else "audio")
+            if track["kind"] == "video":
+                assert int(item.get("lane")) == index and item.get("videoRole") == name
+                continue
+            if not video:
+                lane = sound_lanes.setdefault((track["group"], track["lane"]), -len(sound_lanes) - 1)
+                assert int(item.get("lane")) == lane
+            active = item.findall("audio-channel-source[@active='1']")
+            roles = {int(ch.get("srcCh")): ch.get("role") for ch in active}
+            assert len(active) == result["info"]["channels"]
+            assert roles[track["channel"]] == "dialogue." + name
+            assert item.get("audioRole") == roles[1]
 
 
 def check_otio(path, plan, names, rate):
@@ -183,6 +183,8 @@ def round_trip(root, results, fps, rate):
         outputs = exporter(results, path, fps, "Format test", names)
         if exporter is export_xmeml:
             check_xml(path, plan)
+        elif exporter is export_fcpxml:
+            check_fcp(path, plan, names, rate, len(results))
         else:
             checks[exporter](outputs if exporter is export_edl else path, plan, names, rate)
 
@@ -196,6 +198,24 @@ def test_lanes(results):
     assert [(c["start"], c["end"]) for c in tracks[0]["clips"]][0] == (0, 120)
     assert tracks[0]["clips"][0]["out"] == 120 and tracks[1]["clips"][0]["start"] == 25
     assert [t["name"] for t in tracks[-2:]] == ["Wide A1 L1", "Wide A1 L2"]
+
+
+def test_fcp_channel_selection(root, stereo):
+    # Reusing a file creates distinct edits, even when one edit has its picture muted.
+    results = [dict(stereo, start=0), dict(stereo, start=1)]
+    tracks = build_tracks(results, 25)
+    skip = {t["id"] for t in tracks if (t["kind"] == "video" and t["lane"] == 1) or t["channel"] == 1}
+    path = root / "selection.fcpxml"
+    export_fcpxml(results, path, 25, skip=skip)
+    xml = ET.parse(path)
+    assert len(xml.findall("resources/asset")) == 1
+    items = xml.findall(".//asset-clip")
+    assert [(i.get("offset"), i.get("srcEnable"), i.get("lane")) for i in items] == [
+        ("0s", "all", "1"), ("1s", "audio", "-1")]
+    for item in items:
+        channels = item.findall("audio-channel-source")
+        assert [(ch.get("srcCh"), ch.get("active")) for ch in channels] == [("1", "0"), ("2", "1")]
+        assert item.get("audioRole") == channels[1].get("role")
 
 
 def test_edl_boundaries(root, results):
@@ -219,7 +239,9 @@ def test_drift_formats(root):
     grid = np.arange(len(source))
     wav(ref, source, sr)
     wav(camera, np.interp(3 * sr + grid[:296 * sr] * 1.000080, grid, source), sr)
-    results = sync([ref, camera])
+    from synco_tools import media_groups
+    groups = media_groups([ref, camera])
+    results = sync(groups, groups=groups)
     stable, drifted = results
     assert stable["drift_ppm"] is None and abs(drifted["drift_ppm"] - 80) < 10
     assert abs(drifted["start"] - stable["start"] - 3) < .002
@@ -304,7 +326,7 @@ def test_cli(root, results):
     assert len(outputs) == 2 and not edl.exists()
     outputs[1].write_text("keep")
     rejected = cli("-o", edl)
-    assert rejected.returncode and "Reading" not in rejected.stderr and outputs[1].read_text() == "keep"
+    assert rejected.returncode and "Matching" not in rejected.stderr and outputs[1].read_text() == "keep"
     assert cli("-o", edl, "--force").returncode == 0 and outputs[1].read_text().startswith("TITLE:")
 
 
@@ -324,6 +346,7 @@ if __name__ == "__main__":
         assert not list(root.iterdir())
         results = make_media(root)
         test_lanes(results)
+        test_fcp_channel_selection(root, results[2])
         test_edl_boundaries(root, results)
         for fps, rate in [(29.97, Fraction(30000, 1001)), (25, Fraction(25)), (59.94, Fraction(60000, 1001))]:
             round_trip(root, results, fps, rate)

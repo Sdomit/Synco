@@ -1,0 +1,20 @@
+# Changelog
+
+This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-18
+
+### Added
+
+- **Audio sync** matches waveforms across cameras and preserves real-time gaps between recorder files. Analysis estimates clock drift, runs in parallel and caches results.
+- **Desktop editing** includes a dark PySide6 interface, a waveform timeline, single and multicam playback, mute and solo, track renaming, clip nudging, manual placement and undo.
+- **Project files** use the `.synco` format with autosave, recovery and media relinking.
+- **Timeline interchange** supports FCP7 XML, FCPXML, CMX 3600 EDL, OpenTimelineIO and AAF in one export. XML, FCPXML, EDL and OTIO carry drift correction.
+- **Deliverables** include stream-copied camera video with synced recorder audio, automatic rough cuts, HTML or PDF sync reports, and versioned output names.
+- **Automation** includes CLI watch and batch jobs, job logs and archiving, and a Resolve Media Pool utility.
+- **Windows distribution** includes a portable x64 ZIP with desktop and console executables, bundled FFmpeg tools and an opt-in update check.
+
+[Unreleased]: https://github.com/Sdomit/synco/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Sdomit/synco/releases/tag/v0.1.0

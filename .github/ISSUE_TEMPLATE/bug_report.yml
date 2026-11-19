@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a problem with syncing, playback, packaging or export.
+body:
+  - type: input
+    id: synco-version
+    attributes:
+      label: Synco version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2 x64
+    validations:
+      required: true
+  - type: input
+    id: editor
+    attributes:
+      label: Editor and version
+      description: Include the exact editor version for an import or export problem.
+  - type: dropdown
+    id: export-format
+    attributes:
+      label: Export format
+      multiple: true
+      options:
+        - FCP7 XML
+        - FCPXML
+        - CMX 3600 EDL
+        - OpenTimelineIO
+        - AAF
+        - Merged clips
+        - Not applicable
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the media layout and the CLI command or GUI steps.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include any error text.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Sync report or attachments
+      description: If available, attach a redacted sync report from the File menu or CLI --report. Remove private paths and other sensitive details before sharing.

@@ -1,4 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import base64
+import io
 import os
 import re
 import shutil
@@ -9,6 +11,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import TestCase
 from unittest.mock import patch
 
 import aaf2
@@ -52,7 +55,16 @@ def test_merge(root):
     results = [placed(cam, 2), placed(a, 0), placed(b, 5)]
     def digest(path):
         return ff("-i", path, "-map", "0:v:0", "-c", "copy", "-f", "md5", "-")
-    merged, = tools.merge_clips(results, root / "merged", keep_camera=True)
+    updates = []
+    merged, = tools.merge_clips(results, root / "merged", keep_camera=True, progress=lambda *u: updates.append(u))
+    assert [u[0] for u in updates] == sorted(u[0] for u in updates)
+    assert updates[-1][0] == updates[-1][1]
+    with tempfile.TemporaryDirectory() as temp:
+        updates.clear()
+        tools.sequence_entries(results, temp, "Sequence", 25, ["xml", "otio"], progress=lambda *u: updates.append(u))
+        assert [u[0] for u in updates] == sorted(u[0] for u in updates)
+        assert updates[0][0] == 0 and updates[-1][:2] == (2, 2)
+        assert any(0 < u[0] < 1 and cam.name in u[2] for u in updates)
     assert merged.name == "Take 01_synced.mov" and digest(cam) == digest(merged)
     info = core.probe(merged)
     assert info["timecode"] == "01:02:03:04" and info["audio_streams"] == [1, 1] and info["audio_depth"] == 24
@@ -215,6 +227,33 @@ def test_batch_cli(root, archived):
     assert (inbox / "_done" / job.name / "synco.log").is_file()
 
 
+def test_denied_output(root):
+    message = f"Cannot write to {root}: permission denied"
+    check = TestCase()
+    with patch.object(Path, "open", side_effect=PermissionError), patch.object(core, "sync") as sync:
+        for option, target in (("--out", root), ("-o", root / "sync.xml"), ("--merge-dir", root)):
+            began = time.monotonic()
+            argv = ["synco", option, str(target), str(root / "input.wav")]
+            with patch.object(sys, "argv", argv), patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+                with check.assertRaises(SystemExit) as failure:
+                    tools.main()
+                assert failure.exception.code == 1 and err.getvalue() == message + "\n"
+            assert time.monotonic() - began < 5
+        sync.assert_not_called()
+        for ext, exporter in core.EXPORTERS.values():
+            began = time.monotonic()
+            with check.assertRaises(PermissionError) as failure:
+                exporter([], root / ("test" + ext), 25)
+            assert str(failure.exception) == message and time.monotonic() - began < 5
+
+    # Windows can allow creating a file but deny creating a subdirectory.
+    with patch.object(Path, "mkdir", side_effect=PermissionError) as mkdir:
+        with check.assertRaises(PermissionError) as failure, core.export_staging(root):
+            assert False, "denied staging folder was opened"
+        mkdir.assert_called_once()
+        assert str(failure.exception) == message
+
+
 def test_publication(root):
     out = root / "versions"
     out.mkdir()
@@ -236,12 +275,19 @@ def test_publication(root):
 
 
 def test_ui(root, results):
-    from PySide6.QtWidgets import QDialog, QMessageBox
+    from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
     from synco_app import ExportDialog
     out = root / "ui"
     out.mkdir()
     with gui() as w:
         w.sync_finished(results)
+        dialog = ExportDialog(w)
+        dialog.path.setText(str(out / "test.xml"))
+        with patch.object(Path, "open", side_effect=PermissionError), patch.object(QMessageBox, "warning") as warning:
+            dialog.accept()
+            warning.assert_called_once_with(dialog, "Export", f"Cannot write to {out}: permission denied")
+            assert dialog.result() != QDialog.Accepted
+        dialog.deleteLater()
         w.sequence.setText("Day One")
         w.show_cut.setChecked(True)
         assert w.timeline.cut
@@ -258,6 +304,10 @@ def test_ui(root, results):
                 wait_worker(w)
                 for name in ("day-one", "day-one-rough-cut"):
                     assert (out / f"production_sync_{name}_v{i:03}.xml").exists()
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(out)), patch.object(w, "deliverable_options", return_value=True):
+            w.export_report()
+            wait_worker(w, timeout=20)
+            assert next(out.glob("*.pdf")).read_bytes().startswith(b"%PDF")
         path = out / "edit.synco"
         assert w.save_project(path)
         w.project_name = ""
@@ -272,6 +322,7 @@ if __name__ == "__main__":
         results = test_merge(root)
         test_cut(root, results)
         test_report(root, results)
+        test_denied_output(root)
         test_publication(root)
         test_ui(root, results)
         archived = test_jobs(root, results)
