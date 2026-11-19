@@ -716,6 +716,24 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
 
 
 def main():
+    if sys.argv[1:2] == ["plugins"]:
+        from synco_plugins import manage_plugins
+        parser = argparse.ArgumentParser(prog="synco-cli plugins")
+        action = parser.add_mutually_exclusive_group(required=True)
+        action.add_argument("--install-detected", action="store_true", help="install plugins for detected editors")
+        action.add_argument("--uninstall-all", action="store_true", help="remove plugins managed by this installation")
+        return manage_plugins(parser.parse_args(sys.argv[2:]).install_detected)
+    if sys.argv[1:] == ["--clear-cache-settings"]:
+        from PySide6.QtCore import QSettings
+        from synco_plugins import guard_location
+        from synco_state import directory
+        cache = directory() / "cache"
+        guard_location(cache)
+        remaining = synco_cache.trim(cache, limit=0)
+        settings = QSettings("Synco", "Synco")
+        settings.clear()
+        settings.sync()
+        return int(bool(remaining) or settings.status() != QSettings.Status.NoError)
     if sys.argv[1:] == ["serve"]:
         from synco_service import serve
         return serve()
@@ -731,7 +749,8 @@ def main():
     def progress(done, total, message):
         print(f"[{done}/{total}] {message}", file=sys.stderr, flush=True)
 
-    parser = argparse.ArgumentParser(epilog="Use synco-cli serve to start the local editor service.")
+    parser = argparse.ArgumentParser(epilog="Use synco-cli serve to start the local editor service "
+                                            "or synco-cli plugins --help to manage editor plugins.")
     formats = {ext[1:]: exporter for ext, exporter in core.EXPORTERS.values()}
     parser.add_argument("-o", "--output", type=Path, metavar="OUT")
     def format_list(value):

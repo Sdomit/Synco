@@ -79,6 +79,37 @@ def detect(program_files=None):
     return {"resolve": version, "utility": version, "premiere": ", ".join(versions) if versions else None}
 
 
+def supported(key, version):
+    return version is not None and (key != "premiere" or any(
+        v.startswith("26.") or v == "2026" for v in version.split(", ")))
+
+
+def manage_plugins(install):
+    action = "install" if install else "uninstall"
+    if install:
+        editors = detect()
+        keys = [key for key in ("premiere", "utility", "resolve") if supported(key, editors[key])]
+    else:
+        # A portable copy or another installation may own the current integrations.
+        state = record()
+        keys = state["plugins"] if Path(state.get("cli", "")) == cli_path() else ()
+    failed = False
+    for key in keys:
+        try:
+            apply(key, action)
+            print(f"{LABELS[key]} {action}ed.")
+        except (PermissionError, FileNotFoundError) as exc:
+            if key == "resolve" and install:
+                print(f"{LABELS[key]} skipped ({exc}). It can be installed later from Plugins > Install editor plugins.")
+            else:
+                print(f"{LABELS[key]}: {exc}", file=sys.stderr)
+                failed = True
+        except (OSError, ValueError, RuntimeError, ET.ParseError, zipfile.BadZipFile) as exc:
+            print(f"{LABELS[key]}: {exc}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
 def record():
     try:
         return json.loads((synco_state.directory() / "plugins.json").read_text(encoding="utf-8"))

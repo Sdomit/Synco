@@ -24,6 +24,7 @@ try {
     }
     $bytes = (Get-ChildItem -LiteralPath $folder -File -Recurse | Measure-Object Length -Sum).Sum
     Write-Host ("Synco folder {0:N1} MiB. Archive {1}" -f ($bytes / 1MB), $zip)
+    & (Join-Path $PSScriptRoot 'build_installer.ps1') -Python $Python -IfAvailable
 } finally {
     Pop-Location
 }

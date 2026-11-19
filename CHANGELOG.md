@@ -4,6 +4,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+- Added a Windows installer with optional desktop and editor integrations. Uninstall can remove the integrations and clear local cache and settings. The portable ZIP remains available.
+- Added `synco-cli plugins --install-detected` and `--uninstall-all` for unattended editor plugin management.
+
 - Added offline editor installation, updates and removal from Synco’s Plugins menu.
 - Added a Resolve Studio Workflow Integration and a signed Premiere Pro 2026 CEP panel with editable device groups, cancellable sync jobs and automatic FCP7 XML import.
 - Added the authenticated local `serve` CLI mode. The Resolve Utility script can now find the CLI through the install record.

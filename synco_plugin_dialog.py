@@ -53,9 +53,7 @@ class PluginDialog(QDialog):
             label.setText(state)
             install.setText("Update" if installed else "Install")
             version = self.editors[key]
-            supported = version is not None and (key != "premiere" or any(
-                v.startswith("26.") or v == "2026" for v in version.split(", ")))
-            install.setEnabled(not self.busy and supported and not state.startswith("Installed"))
+            install.setEnabled(not self.busy and plugins.supported(key, version) and not state.startswith("Installed"))
             remove.setEnabled(not self.busy and installed)
 
     def start(self, key, action, elevated=False):

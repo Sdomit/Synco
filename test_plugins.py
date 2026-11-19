@@ -1,11 +1,14 @@
 """Offline editor integration tests. Never install to a real editor or contact a live project."""
 import argparse
+import contextlib
 import http.client
+import io
 import json
 import os
 import py_compile
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,9 +20,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 import synco_plugins as plugins
 import synco_service as service
+import synco_tools
 from synco_plugin_dialog import PluginDialog
 
 
@@ -151,6 +156,31 @@ def test_install(root):
          patch.object(plugins, "exe_version", side_effect=lambda f: versions[f.relative_to(programs).as_posix()]):
         assert plugins.detect() == dict(resolve="21.0.0.20", utility="21.0.0.20", premiere="26.2.2")
         assert all(v is None for v in plugins.detect(root / "empty").values())
+        def run_cli(option):
+            with patch.object(sys, "argv", ["synco-cli", "plugins", option]):
+                assert synco_tools.main() == 0
+
+        with patch.object(plugins, "elevated_copy", side_effect=AssertionError("Unexpected elevation")):
+            run_cli("--install-detected")
+            assert all(plugins.status(k).startswith("Installed") for k in plugins.LABELS)
+            with patch.object(plugins, "cli_path", return_value=root / "another/synco-cli.exe"):
+                run_cli("--uninstall-all")
+            assert all(plugins.destination(k).exists() for k in plugins.LABELS)
+            run_cli("--uninstall-all")
+            assert not any(plugins.destination(k).exists() for k in plugins.LABELS)
+            change = plugins.change_files
+            def deny_panel(key, action):
+                if key == "resolve":
+                    raise PermissionError(13, "Access denied", str(plugins.destination(key).parent))
+                change(key, action)
+            with patch.object(plugins, "change_files", side_effect=deny_panel), contextlib.redirect_stdout(io.StringIO()) as log:
+                run_cli("--install-detected")
+            assert "Plugins > Install editor plugins" in log.getvalue()
+            assert set(plugins.record()["plugins"]) == {"utility", "premiere"}
+            run_cli("--uninstall-all")
+            with patch.object(plugins, "detect", return_value=dict(resolve=None, utility=None, premiere="25.2")):
+                run_cli("--install-detected")
+            assert not plugins.record()["plugins"]
         for key in plugins.LABELS:
             assert plugins.status(key) == "Not installed"
             plugins.apply(key, "install")
@@ -220,6 +250,29 @@ def test_install(root):
             helper.assert_called_once_with("install")
             assert state.text().startswith("Installed v")
         dialog.close()
+
+
+def test_uninstall_cleanup(root):
+    local = root / "cleanup"
+    cache = local / "Synco/cache"
+    cache.mkdir(parents=True)
+    entry = cache / ("a" * 40 + ".audio.npy")
+    project = cache / "my project.synco"
+    entry.write_bytes(b"cached audio")
+    project.write_bytes(b"user project")
+
+    class TestSettings(QSettings):
+        def __init__(self, *args):
+            super().__init__(str(local / "settings.ini"), QSettings.Format.IniFormat)
+
+    settings = TestSettings()
+    settings.setValue("cacheGB", 5)
+    settings.sync()
+    with patch.dict(os.environ, LOCALAPPDATA=str(local)), patch("PySide6.QtCore.QSettings", TestSettings), \
+         patch.object(sys, "argv", ["synco-cli", "--clear-cache-settings"]):
+        assert synco_tools.main() == 0
+    assert not entry.exists() and project.read_bytes() == b"user project"
+    assert not TestSettings().contains("cacheGB")
 
 
 def test_sources(root):
@@ -295,6 +348,7 @@ if __name__ == "__main__":
         test_sources(root)
         test_service(root)
         test_install(root)
+        test_uninstall_cleanup(root)
         if args.bundle:
             test_bundle(root, args.bundle.resolve())
     print(f"Runtime {time.monotonic() - started:.2f} s")

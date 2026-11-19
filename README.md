@@ -31,15 +31,17 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-Download `Synco-0.1.0-win64.zip` from [GitHub Releases](https://github.com/Sdomit/Synco/releases). Extract the entire ZIP on Windows 10 or 11 x64. No installation is needed.
+For Windows 10 or 11 x64, the recommended download is **Synco-0.1.0-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
 
-The ZIP contains `Synco.exe`, `synco-cli.exe`, the Python and Qt runtime files, FFmpeg and FFprobe, the licence and third-party notices, and the offline editor plugin payloads.
+The installer is unsigned. If SmartScreen shows **Windows protected your PC** when opening the installer from the official release, choose **More info** → **Run anyway**.
+
+For a portable installation, download **Synco-0.1.0-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
 
 ## Quick start
 
 ### Desktop app
 
-1. Open `Synco.exe` from the extracted folder.
+1. Open **Synco** from the Start menu or run `Synco.exe` from the extracted portable folder.
 2. Use **Add Folder** once per camera. Add the recorder folder the same way, or use **Add Files** for individual recordings.
 3. Click **Sync** and review the status and confidence in the clip list.
 4. Scrub the waveform timeline, choose **Multicam** to compare angles, and adjust any clip that needs manual placement.

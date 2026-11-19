@@ -8,6 +8,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtCore import QBuffer, QIODevice
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 from synco_app import make_logo
 
@@ -29,5 +30,20 @@ def write_icon(path):
     path.write_bytes(header + images)
 
 
+def write_wizard_images(folder):
+    app = QApplication.instance() or QApplication([])
+    for filename, width, height, size in (("Wizard.bmp", 164, 314, 124), ("WizardSmall.bmp", 55, 55, 45)):
+        image = QImage(width, height, QImage.Format_RGB32)
+        image.fill(QColor("#1e1f22"))
+        painter = QPainter(image)
+        painter.drawPixmap((width - size) // 2, (height - size) // 2, make_logo(size))
+        painter.end()
+        if not image.save(str(folder / filename), "BMP"):
+            raise OSError(f"Could not render {filename}")
+
+
 if __name__ == "__main__":
-    write_icon(Path(sys.argv[1]))
+    if sys.argv[1] == "--wizard":
+        write_wizard_images(Path(sys.argv[2]))
+    else:
+        write_icon(Path(sys.argv[1]))
