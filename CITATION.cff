@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use Synco, please cite it using this metadata."
+title: Synco
+authors:
+  - given-names: Sarmad
+    family-names: Domit
+version: "0.1.2"
+repository-code: https://github.com/Sdomit/Synco
+url: https://www.sarmaddomit.com/
+license: GPL-3.0-or-later

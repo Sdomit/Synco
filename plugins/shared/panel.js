@@ -99,6 +99,11 @@ async function run(kind) {
     }
 }
 if (host) {
+    ui("author").onclick = async event => {
+        event.preventDefault();
+        try { await host.openExternal(event.currentTarget.href); }
+        catch (error) { ui("status").textContent = error.message; }
+    };
     checkVersion();
     window.addEventListener("focus", checkVersion);
     const sequence = host.name === "Premiere Pro";

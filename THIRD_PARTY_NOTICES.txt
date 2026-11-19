@@ -1,4 +1,5 @@
 Synco for Windows
+Synco - Copyright (C) 2026 Sarmad Domit
 
 FFmpeg and FFprobe 9.0.2 from Gyan's full Windows build are separate executables
 distributed under the GNU General Public License version 3 (GPLv3).

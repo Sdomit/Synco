@@ -1,10 +1,14 @@
 "use strict";
-const {app, BrowserWindow, ipcMain} = require("electron");
+const {app, BrowserWindow, ipcMain, shell} = require("electron");
 const path = require("path");
 const sdk = require("./WorkflowIntegration.node");
 const service = require("./service");
 const {PanelError, source, restore, importTimeline} = require("./timeline");
 let window, resolve;
+const externalLinks = new Set([
+    "https://www.sarmaddomit.com/", "https://github.com/Sdomit", "https://linkedin.com/in/sarmad-domit",
+    "https://sarmaddomit.artstation.com/", "https://instagram.com/call.me.sarmad", "https://ko-fi.com/sarmaddomit",
+    "https://github.com/Sdomit/Synco", "https://github.com/Sdomit/Synco/issues"]);
 if (process.platform === "win32") app.setAppUserModelId("Synco.Resolve");
 
 async function project() {
@@ -27,6 +31,10 @@ app.whenReady().then(() => {
     window.webContents.on("will-navigate", event => event.preventDefault());
     window.webContents.setWindowOpenHandler(() => ({action: "deny"}));
     const handlers = {
+        openExternal: url => {
+            if (!externalLinks.has(url)) throw new PanelError("Unknown external link.");
+            return shell.openExternal(url);
+        },
         serviceVersion: service.serviceVersion,
         selection: async mode => source(await project(), mode),
         restore: async context => restore(await project(), context),

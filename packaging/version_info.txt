@@ -1,0 +1,13 @@
+VSVersionInfo(
+    ffi=FixedFileInfo(filevers=(0, 1, 2, 0), prodvers=(0, 1, 2, 0), fileType=1),
+    kids=[
+        StringFileInfo([StringTable("040904B0", [
+            StringStruct("CompanyName", "Sarmad Domit"),
+            StringStruct("ProductName", "Synco"),
+            StringStruct("ProductVersion", "0.1.2"),
+            StringStruct("FileVersion", "0.1.2"),
+            StringStruct("LegalCopyright", "Copyright (C) 2026 Sarmad Domit. GPL-3.0-or-later.")
+        ])]),
+        VarFileInfo([VarStruct("Translation", [1033, 1200])])
+    ]
+)

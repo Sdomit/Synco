@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -21,9 +22,67 @@ from test_formats import make_media
 from test_synco import gui
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices, QImage
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QPushButton, QToolBar
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLabel, QMenu, QPlainTextEdit, QPushButton, QToolBar
+from synco_app import AboutDialog
 
 utility = runpy.run_path(str(Path(__file__).parent / "resolve/Synco Sync.py"))
+
+
+def test_author_metadata():
+    base = Path(__file__).resolve().parent
+    citation = (base / "CITATION.cff").read_text(encoding="utf-8")
+    funding = (base / ".github/FUNDING.yml").read_text(encoding="utf-8")
+    expected = {"cff-version": "1.2.0", "title": "Synco", "version": core.__version__,
+                "repository-code": "https://github.com/Sdomit/Synco", "url": "https://www.sarmaddomit.com/",
+                "license": "GPL-3.0-or-later"}
+    try:
+        import yaml
+    except ImportError:
+        assert funding.strip() == "ko_fi: sarmaddomit"
+        for key, value in expected.items():
+            assert f"{key}: {value}" in citation.replace('"', "").splitlines()
+        assert "  - given-names: Sarmad\n    family-names: Domit" in citation
+    else:
+        assert yaml.safe_load(funding) == {"ko_fi": "sarmaddomit"}
+        data = yaml.safe_load(citation)
+        assert {key: data[key] for key in expected} == expected
+        author, = data["authors"]
+        assert (author["given-names"], author["family-names"]) == ("Sarmad", "Domit")
+
+
+def test_about():
+    with gui() as window:
+        help_menu = next(menu for menu in window.menuBar().findChildren(QMenu) if menu.title() == "&Help")
+        actions = {action.text(): action for action in help_menu.actions()}
+        with patch.object(QDesktopServices, "openUrl") as open_url:
+            for name, url in (("Report an issue...", "https://github.com/Sdomit/Synco/issues"),
+                              ("Support Synco on Ko-fi...", "https://ko-fi.com/sarmaddomit")):
+                actions[name].trigger()
+                open_url.assert_called_with(QUrl(url))
+        with patch.object(QDialog, "exec", QDialog.show):
+            actions["About Synco"].trigger()
+            about = window.findChild(AboutDialog)
+            assert about.isVisible()
+            labels = [label for label in about.findChildren(QLabel) if label.isVisible()]
+            assert any(not label.pixmap().isNull() for label in labels)
+            assert {f"Synco {core.__version__}", "by Sarmad Domit",
+                    "Technical Operations & Workflow Automation Specialist"} <= {label.text() for label in labels}
+            links = {url for label in labels if label.openExternalLinks()
+                     for url in re.findall(r'href="([^"]+)"', label.text())}
+            assert links == {"https://www.sarmaddomit.com/", "https://github.com/Sdomit",
+                             "https://linkedin.com/in/sarmad-domit", "https://sarmaddomit.artstation.com/",
+                             "https://instagram.com/call.me.sarmad", "https://ko-fi.com/sarmaddomit",
+                             "https://github.com/Sdomit/Synco/issues"}
+            licence = next(label for label in labels if "GPL-3.0-or-later" in label.text())
+            assert "Third-party notices" in licence.text()
+            urls = re.findall(r'href="([^"]+)"', licence.text())
+            assert [Path(QUrl(url).toLocalFile()).name for url in urls] == ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+            for url in urls:
+                licence.linkActivated.emit(url)
+                viewer = next(dialog for dialog in about.findChildren(QDialog) if dialog.isVisible())
+                contents = (Path(__file__).parent / viewer.windowTitle()).read_text(encoding="utf-8")
+                assert viewer.findChild(QPlainTextEdit).toPlainText() == contents
+                viewer.close()
 
 
 @patch.object(core, "__version__", "0.1.1")
@@ -178,14 +237,15 @@ def test_installer_upgrade(root):
     for folder in (payload, assets, scripts):
         folder.mkdir(parents=True)
     identity = "{" + str(uuid.uuid4()) + "}"
-    key = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + identity + "_is1"
+    uninstall_parent = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    key = uninstall_parent + "\\" + identity + "_is1"
     # Windows backs this private HKCU with a file under the temporary test root.
     # Setup, Uninstall and these assertions share the hive without registering a
     # product in the desktop user's profile, even if the test is interrupted.
     hive = root / "hkcu.dat"
     def uninstall_keys():
         try:
-            parent = winreg.OpenKey(hkcu, key.rsplit("\\", 1)[0],
+            parent = winreg.OpenKey(hkcu, uninstall_parent,
                                     0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
         except FileNotFoundError:
             return set()
@@ -279,6 +339,10 @@ end;
         raise ctypes.WinError(error)
     hkcu = hive_handle.value
     try:
+        # A volatile create in an empty hive makes all missing ancestors volatile.
+        # Seed the stable Windows branch before Setup can create any shell keys.
+        # Leave the product key for Inno to create on the first install.
+        winreg.CreateKeyEx(hkcu, uninstall_parent, 0, winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY).Close()
         assert not uninstall_keys()
         run(old, *silent, "/CURRENTUSER", "/DIR=" + str(install), "/TASKS=desktopicon,plugins")
         assert registration() == "0.1.1" and (install / "old-only.dll").is_file()
@@ -468,6 +532,8 @@ if __name__ == "__main__":
     parser.add_argument("--live-resolve", action="store_true")
     args = parser.parse_args()
     started = time.monotonic()
+    test_author_metadata()
+    test_about()
     test_updates()
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)

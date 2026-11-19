@@ -45,7 +45,7 @@ pyz = PYZ(a.pure)
 
 def executable(name, console):
     return EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, icon=str(icon),
-               console=console, upx=False, contents_directory=".")
+               version=str(root / "packaging/version_info.txt"), console=console, upx=False, contents_directory=".")
 
 gui = executable("Synco", False)
 cli = executable("synco-cli", True)

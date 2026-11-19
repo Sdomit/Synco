@@ -1,6 +1,6 @@
 # Windows releases
 
-1. Bump `synco_core.__version__` to the semantic version being released. Update the source plugin manifests, Resolve package metadata and the Utility script's source version for manual installations. Move the Unreleased notes in CHANGELOG.md into the new version section.
+1. Bump `synco_core.__version__` to the semantic version being released. Update `CITATION.cff`, the Windows version resource in `packaging/version_info.txt`, the source plugin manifests, Resolve package metadata and the Utility script's source version for manual installations. Move the Unreleased notes in CHANGELOG.md into the new version section.
 2. On 64-bit Windows, install Python 3.11, the repository requirements, PyInstaller and Inno Setup 6. Set `SYNCO_ISCC` to the full path of ISCC.exe if it is outside the default per-user location. Set `SYNCO_FFMPEG_DIR` to the directory containing the release FFmpeg and FFprobe binaries.
 3. Run `.\packaging\build.ps1`. The build signs the Premiere package, freezes Synco, builds the ZIP and Setup wizard, and writes both artifact names and their SHA-256 hashes to `dist/SHA256SUMS.txt`.
 4. Record this build's file list before tagging. Run `python packaging/installer_inventory.py dist/Synco packaging/released-files.txt build/synco/obsolete.iss --record` and include the inventory in the release revision. It accumulates shipped paths so upgrades across multiple versions can remove obsolete files. The initial inventory covers the 0.1.0 and 0.1.1 Windows ZIPs.

@@ -221,6 +221,9 @@ def test_install(root):
                       "premiere": target / "CSXS/manifest.xml"}[key]
             original = marker.read_bytes()
             assert plugins.__version__.encode() in original
+            if key in ("resolve", "premiere"):
+                page = (target / "index.html").read_text(encoding="utf-8")
+                assert 'href="https://www.sarmaddomit.com/">Synco by Sarmad Domit</a>' in page
             marker.write_bytes(original.replace(plugins.__version__.encode(), b"0.0.1"))
             assert plugins.status(key) == "Update available (v0.0.1)"
             marker.write_bytes(original)
@@ -243,8 +246,11 @@ def test_install(root):
                 assert (target / native.name).read_bytes() == native.read_bytes()
                 manifest = ET.parse(target / "manifest.xml").find("Plugin")
                 assert manifest.findtext("Id") == "com.synco.resolve"
+                assert "Sarmad Domit" in manifest.findtext("Description")
                 assert all(manifest.findtext(k) for k in ("Name", "Description", "Version", "FilePath"))
-                assert json.loads((target / "package.json").read_text())["main"] == manifest.findtext("FilePath")
+                package_info = json.loads((target / "package.json").read_text())
+                assert package_info["main"] == manifest.findtext("FilePath")
+                assert package_info["author"] == "Sarmad Domit"
                 assert png_size(target / "Synco.png") == (256, 256)
                 ico = (target / "Synco.ico").read_bytes()
                 reserved, kind, count = struct.unpack_from("<HHH", ico)
@@ -266,6 +272,7 @@ def test_install(root):
                 native.with_suffix(".bak").rename(native)
             if key == "premiere":
                 manifest = ET.parse(target / "CSXS/manifest.xml").getroot()
+                assert manifest.findtext("Author") == "Sarmad Domit"
                 assert manifest.find(".//Host").get("Name") == "PPRO"
                 assert manifest.find(".//RequiredRuntime").get("Name") == "CSXS"
                 assert manifest.findtext(".//Menu") == "Synco" and manifest.findtext(".//Type") == "Panel"
@@ -507,6 +514,8 @@ def test_utility_window(outcome):
     client.version = "0.0.1"
     client.request.side_effect = request
     def loop():
+        assert items["Author"].OpenExternalLinks
+        assert '<a href="https://www.sarmaddomit.com/">Synco by Sarmad Domit</a>' in items["Author"].Text
         assert items["Source"].values == ["Current timeline", "Selected clips", "Current bin"]
         assert items["Sequence"].PlaceholderText == "Cut - Synced"
         events.Sync.Clicked({})
@@ -669,15 +678,57 @@ def test_editors(node, base):
         app.project = null;
         assert.match(jsx.selection("selected"), /Open a Premiere project/);
     }
+    async function externalLinksTest() {
+        const directory = "./plugins/resolve/com.synco.resolve/";
+        const handlers = {}, opened = [], mainFrame = {}, page = {};
+        class BrowserWindow {
+            constructor() { this.webContents = {mainFrame, on() {}, setWindowOpenHandler() {}}; }
+            removeMenu() {}
+            loadFile() {}
+        }
+        const electron = {
+            app: {whenReady: () => Promise.resolve(), on() {}}, BrowserWindow,
+            ipcMain: {handle: (channel, handler) => { handlers[channel] = handler; }},
+            ipcRenderer: {invoke: (channel, ...args) => handlers[channel]({senderFrame: mainFrame}, ...args)},
+            contextBridge: {exposeInMainWorld: (key, api) => { page[key] = api; }},
+            shell: {openExternal: url => opened.push(url)}
+        };
+        const modules = {electron, path: require("path"), "./service": {}, "./timeline": {PanelError: Error},
+                         "./WorkflowIntegration.node": {}};
+        const context = {require: name => modules[name], process: {platform: "linux"}, __dirname: directory};
+        vm.runInNewContext(fs.readFileSync(directory + "main.js", "utf8"), context);
+        await Promise.resolve();
+        vm.runInNewContext(fs.readFileSync(directory + "preload.js", "utf8"), {require: () => electron});
+        const allowed = ["https://www.sarmaddomit.com/", "https://github.com/Sdomit",
+            "https://linkedin.com/in/sarmad-domit", "https://sarmaddomit.artstation.com/",
+            "https://instagram.com/call.me.sarmad", "https://ko-fi.com/sarmaddomit",
+            "https://github.com/Sdomit/Synco", "https://github.com/Sdomit/Synco/issues"];
+        for (const url of allowed) await page.synco.openExternal(url);
+        for (const url of ["file:///C:/example", "https://www.sarmaddomit.com/other", "https://github.com/",
+                           "https://www.sarmaddomit.com.example/", "mailto:other@example.com", null])
+            await assert.rejects(page.synco.openExternal(url));
+        assert.deepEqual(opened, allowed);
+
+        const cepWindow = {cep_node: {require: name => name.endsWith("service.js") ? {} : require(name)},
+                           cep: {util: {openURLInDefaultBrowser: url => { opened.push(url); return 0; }}}};
+        vm.runInNewContext(fs.readFileSync("./plugins/premiere/com.synco.premiere/host.js", "utf8"),
+            {window: cepWindow, location: {href: "file:///C:/Synco/index.html"}});
+        cepWindow.synco.openExternal(allowed[0]);
+        assert.equal(opened.at(-1), allowed[0]);
+    }
     async function versionNoticeTest() {
+        const website = "https://www.sarmaddomit.com/";
         for (const name of ["DaVinci Resolve Studio", "Premiere Pro"]) {
-            let running = "0.1.1", focus;
+            let running = "0.1.1", focus, opened, prevented = false;
             const widgets = {};
             const document = {querySelector: () => ({content:"0.1.1"}),
                 getElementById: id => widgets[id] ||= {}};
-            const window = {synco: {name, serviceVersion: async () => running},
+            const window = {synco: {name, serviceVersion: async () => running, openExternal: url => { opened = url; }},
                 addEventListener: (event, handler) => { if (event === "focus") focus = handler; }};
             vm.runInNewContext(fs.readFileSync("./plugins/shared/panel.js", "utf8"), {window, document});
+            await widgets.author.onclick({currentTarget: {href: website}, preventDefault() { prevented = true; }});
+            assert.ok(prevented);
+            assert.equal(opened, website);
             await focus();
             assert.equal(widgets.versionNotice.hidden, true);
             running = "0.1.2";
@@ -685,7 +736,8 @@ def test_editors(node, base):
             assert.equal(widgets.versionNotice.hidden, false);
         }
     }
-    resolveTest().then(premiereTest).then(versionNoticeTest).catch(e => {console.error(e);process.exitCode=1;});
+    resolveTest().then(premiereTest).then(externalLinksTest).then(versionNoticeTest)
+        .catch(e => {console.error(e);process.exitCode=1;});
     """
     subprocess.run([node, "-e", script], cwd=base, check=True, timeout=10)
 

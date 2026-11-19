@@ -8,6 +8,8 @@
   <a href="#supported-formats"><img src="https://img.shields.io/badge/formats-XML%20%7C%20FCPXML%20%7C%20EDL%20%7C%20AAF%20%7C%20OTIO-16826C" alt="XML, FCPXML, EDL, AAF and OTIO"></a>
 </p>
 
+<p align="center"><small><a href="https://www.sarmaddomit.com/">Made by Sarmad Domit</a></small></p>
+
 <p align="center"><b><a href="https://github.com/Sdomit/Synco/releases/latest">Download for Windows</a></b> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#supported-formats">Formats</a> &nbsp;·&nbsp; <a href="#how-it-works">How it works</a></p>
 
 ![Synco showing the wedding demo with a multicam viewer and waveform timeline](docs/images/hero.png)
@@ -31,11 +33,11 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-For Windows 10 or 11 x64, the recommended download is **Synco-0.1.1-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
+For Windows 10 or 11 x64, the recommended download is **Synco-0.1.2-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
 
 The installer is unsigned. If SmartScreen shows **Windows protected your PC** when opening the installer from the official release, choose **More info** → **Run anyway**.
 
-For a portable installation, download **Synco-0.1.1-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
+For a portable installation, download **Synco-0.1.2-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
 
 ## Updating
 
@@ -183,7 +185,19 @@ Send `X-Synco-Token` from the discovery record with every request to `http://127
 
 See the [contribution guide](CONTRIBUTING.md) for setup, tests and what to include with a bug report or pull request.
 
+## Author
+
+**Sarmad Domit** · Technical Operations & Workflow Automation Specialist
+
+Built by Sarmad Domit for real multicam productions.
+
+[![Website](https://img.shields.io/badge/Website-2a4f9e)](https://www.sarmaddomit.com/) [![LinkedIn](https://img.shields.io/badge/LinkedIn-0a66c2)](https://linkedin.com/in/sarmad-domit) [![GitHub](https://img.shields.io/badge/GitHub-24292f)](https://github.com/Sdomit) [![ArtStation](https://img.shields.io/badge/ArtStation-166888)](https://sarmaddomit.artstation.com/) [![Instagram](https://img.shields.io/badge/Instagram-a72b68)](https://instagram.com/call.me.sarmad) [![Ko-fi](https://img.shields.io/badge/Ko--fi-93423d)](https://ko-fi.com/sarmaddomit)
+
+[Support the project on Ko-fi](https://ko-fi.com/sarmaddomit)
+
 ## Licence & third-party
+
+Synco - Copyright (C) 2026 Sarmad Domit
 
 Synco is available under the GNU General Public License version 3 or later (GPL-3.0-or-later). [GPL-3.0 licence text](LICENSE).
 

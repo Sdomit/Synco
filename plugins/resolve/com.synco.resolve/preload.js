@@ -8,6 +8,7 @@ async function invoke(name, ...args) {
 }
 contextBridge.exposeInMainWorld("synco", {
     name: "DaVinci Resolve Studio",
+    openExternal: url => invoke("openExternal", url),
     serviceVersion: () => invoke("serviceVersion"),
     selection: mode => invoke("selection", mode),
     openTimeline: (context, job, duplicate) => invoke("openTimeline", context, job, duplicate),

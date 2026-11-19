@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <BlackmagicDesign><Plugin>
-  <Id>com.synco.resolve</Id><Name>Synco</Name><Version>0.1.1</Version>
-  <Description>Sync timeline and Media Pool clips by waveform</Description><FilePath>main.js</FilePath>
+  <Id>com.synco.resolve</Id><Name>Synco</Name><Version>0.1.2</Version>
+  <Description>Sync timeline and Media Pool clips by waveform. Synco by Sarmad Domit.</Description><FilePath>main.js</FilePath>
 </Plugin></BlackmagicDesign>

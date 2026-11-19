@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<ExtensionManifest Version="7.0" ExtensionBundleId="com.synco.premiere" ExtensionBundleVersion="0.1.1" ExtensionBundleName="Synco">
-  <ExtensionList><Extension Id="com.synco.premiere.panel" Version="0.1.1"/></ExtensionList>
+<ExtensionManifest Version="7.0" ExtensionBundleId="com.synco.premiere" ExtensionBundleVersion="0.1.2" ExtensionBundleName="Synco">
+  <Author>Sarmad Domit</Author>
+  <ExtensionList><Extension Id="com.synco.premiere.panel" Version="0.1.2"/></ExtensionList>
   <ExecutionEnvironment>
     <HostList><Host Name="PPRO" Version="[26.0,26.99]"/></HostList>
     <LocaleList><Locale Code="All"/></LocaleList>

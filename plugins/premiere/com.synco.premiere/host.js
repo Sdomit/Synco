@@ -17,6 +17,10 @@ if (window.cep_node) {
     // Encode arguments as URI components before embedding them in ExtendScript literals.
     const argument = value => JSON.stringify(encodeURIComponent(value));
     window.synco = {name: "Premiere Pro", ...service,
+        openExternal(url) {
+            if (window.cep.util.openURLInDefaultBrowser(url) !== 0)
+                throw new Error("Premiere could not open the link in your browser.");
+        },
         async selection(mode) {
             const [project, name, skipped, ...rows] = (await evaluate("SyncoPanel.selection(" + argument(mode) + ")")).split("\n");
             const paths = [], hints = {};

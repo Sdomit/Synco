@@ -178,6 +178,7 @@ Synco.exe
 THIRD_PARTY_NOTICES.txt
 VCRUNTIME140.dll
 VCRUNTIME140_1.dll
+VERSION.txt
 _asyncio.pyd
 _bz2.pyd
 _ctypes.pyd

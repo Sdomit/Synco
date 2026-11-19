@@ -1,5 +1,7 @@
 # Contributing to Synco
 
+Synco is maintained by [Sarmad Domit](https://www.sarmaddomit.com/).
+
 ## Setup
 
 Use 64-bit Python 3.11 on Windows. Install FFmpeg and FFprobe and make both available on `PATH`.

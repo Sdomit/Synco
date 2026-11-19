@@ -37,6 +37,8 @@ from synco_playback import AudioTransport, CameraGrid, frame_timecode
 BG, PANEL, RAISED, BORDER = "#1e1f22", "#26272b", "#2f3036", "#3a3b41"
 TEXT, MUTED, BLUE, AMBER, RED, NAVY = "#e6e6e6", "#9a9ca3", "#4f8dff", "#ffb020", "#ff5c5c", "#2a4f9e"
 GRAY = "#50535d"
+ISSUES_URL = synco_update.REPO + "/issues"
+SUPPORT_URL = "https://ko-fi.com/sarmaddomit"
 IDLE_HINT = "Drop media files or a folder to detect cameras and audio recorders."
 NO_POSITION = "Nothing to export - no clip has a sync position"
 FPS_CHOICES = ("23.976", "24", "25", "29.97", "30", "50", "59.94", "60")
@@ -144,6 +146,68 @@ def make_logo(size):
             p.fillRect(QRectF(size * .11 + (i + .15) * pitch, y, pitch * .7, h), QColor(color))
     p.end()
     return pix
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("About Synco")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(make_logo(56))
+        header.addWidget(logo)
+        title = QVBoxLayout()
+        title.addWidget(QLabel(f"Synco {synco_core.__version__}", objectName="wordmark"))
+        title.addWidget(QLabel("by Sarmad Domit"))
+        header.addLayout(title, 1)
+        layout.addLayout(header)
+        layout.addWidget(QLabel("Technical Operations & Workflow Automation Specialist"))
+        layout.addWidget(QLabel("Synchronizes camera and recorder clips by audio.", objectName="secondary"))
+
+        def link_row(links):
+            label = QLabel(" &nbsp;·&nbsp; ".join(
+                f'<a style="color:#97baff" href="{escape(url)}">{escape(name)}</a>' for name, url in links))
+            label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+            layout.addWidget(label)
+            return label
+
+        profiles = (("Website", "https://www.sarmaddomit.com/"), ("GitHub", "https://github.com/Sdomit"),
+                    ("LinkedIn", "https://linkedin.com/in/sarmad-domit"),
+                    ("ArtStation", "https://sarmaddomit.artstation.com/"),
+                    ("Instagram", "https://instagram.com/call.me.sarmad"))
+        contact = (("Ko-fi", SUPPORT_URL), ("Report an issue", ISSUES_URL))
+        for row in (profiles, contact):
+            link_row(row).setOpenExternalLinks(True)
+        documents = (("GPL-3.0-or-later", "LICENSE"), ("Third-party notices", "THIRD_PARTY_NOTICES.txt"))
+        files = [(name, QUrl.fromLocalFile(str(Path(__file__).resolve().with_name(file))).toString())
+                 for name, file in documents]
+        link_row(files).linkActivated.connect(self.show_document)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def show_document(self, url):
+        path = Path(QUrl(url).toLocalFile())
+        dialog = QDialog(self)
+        dialog.setWindowTitle(path.name)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        reader = QPlainTextEdit(readOnly=True)
+        try:
+            reader.setPlainText(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            QMessageBox.warning(self, path.name, str(error))
+            return
+        layout.addWidget(reader)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(680, 480)
+        dialog.exec()
 
 
 @lru_cache(maxsize=64)
@@ -1254,8 +1318,9 @@ class SyncoApp(QMainWindow):
         self.plugins_action = action(plugins, "Install editor plugins...", editor_plugins)
         help_menu = bar.addMenu("&Help")
         action(help_menu, "Check for updates now", lambda: self.check_updates(manual=True))
-        action(help_menu, "About Synco", lambda: QMessageBox.about(
-            self, "About Synco", f"Synco {synco_core.__version__}\nSynchronizes camera and recorder clips by audio."))
+        action(help_menu, "About Synco", lambda: AboutDialog(self).exec())
+        action(help_menu, "Report an issue...", lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
+        action(help_menu, "Support Synco on Ko-fi...", lambda: QDesktopServices.openUrl(QUrl(SUPPORT_URL)))
         action(help_menu, "Keyboard shortcuts", lambda: QMessageBox.information(
             self, "Keyboard shortcuts", "Ctrl+N / O / S / Shift+S    New / Open / Save / Save As\n"
             "Ctrl+I / Ctrl+Shift+O    Add files / folder\nCtrl+Enter / Ctrl+E    Sync / Export\n"

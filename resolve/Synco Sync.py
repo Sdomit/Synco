@@ -21,7 +21,7 @@ finally:
     sys.path.pop(0)
 
 # Optional overrides for a manual install or a Resolve edition without UIManager.
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.1.2"
 SYNCO_INSTALL = None
 CONSOLE_SOURCE = "timeline"  # "timeline", "selected", or "bin"
 CONSOLE_SEQUENCE = ""        # Default: current timeline/project name + " - Synced"
@@ -96,7 +96,9 @@ class Window:
             ui.HGroup([ui.Button({"ID": "Sync", "Text": "Sync"}), ui.Button({"ID": "Cancel", "Text": "Cancel"})]),
             ui.Label({"ID": "Progress", "Text": "0%"}),
             ui.Label({"ID": "Status", "Text": "Ready", "WordWrap": True}),
-            ui.Button({"ID": "Back", "Text": "Back to original timeline", "Hidden": True})
+            ui.Button({"ID": "Back", "Text": "Back to original timeline", "Hidden": True}),
+            ui.Label({"ID": "Author", "OpenExternalLinks": True,
+                      "Text": '<small><a href="https://www.sarmaddomit.com/">Synco by Sarmad Domit</a></small>'})
         ]))
         self.items = self.win.GetItems()
         self.items["Source"].AddItems(["Current timeline", "Selected clips", "Current bin"])
