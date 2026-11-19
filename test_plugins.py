@@ -67,6 +67,7 @@ def test_service(root):
     assert len(record["token"]) >= 32
     assert service.serve(folder, .1) == 0 and json.loads(info.read_text()) == record
     assert request(record, "GET", "/health", headers={"X-Synco-Token": ""})[0] == 401
+    assert request(record, "GET", "/health") == (200, {"version": plugins.__version__})
     for headers in ({"Host": "example.com"}, {"Origin": "null"}, {"Origin": "https://example.org"}):
         assert request(record, "GET", "/health", headers=headers)[0] == 403
     assert request(record, "POST", "/sync", {"paths": ["relative.wav"]})[0] == 400
@@ -182,6 +183,14 @@ def test_install(root):
                 assert synco_tools.main() == 0
 
         with patch.object(plugins, "elevated_copy", side_effect=AssertionError("Unexpected elevation")):
+            plugins.apply("utility", "install")
+            receipt = plugins.record()
+            receipt["plugins"]["utility"]["version"] = "0.0.1"
+            plugins.synco_state.write_json(plugins.synco_state.directory() / "plugins.json", receipt)
+            assert plugins.status("utility").startswith("Update available")
+            run_cli("--update-installed")
+            assert plugins.status("utility").startswith("Installed")
+            assert all(plugins.status(k) == "Not installed" for k in ("resolve", "premiere"))
             run_cli("--install-detected")
             assert all(plugins.status(k).startswith("Installed") for k in plugins.LABELS)
             with patch.object(plugins, "cli_path", return_value=root / "another/synco-cli.exe"):
@@ -208,6 +217,13 @@ def test_install(root):
             assert plugins.status(key) == "Installed v" + plugins.__version__
             target = plugins.destination(key)
             assert target.is_relative_to(root)
+            marker = {"utility": target, "resolve": target / "manifest.xml",
+                      "premiere": target / "CSXS/manifest.xml"}[key]
+            original = marker.read_bytes()
+            assert plugins.__version__.encode() in original
+            marker.write_bytes(original.replace(plugins.__version__.encode(), b"0.0.1"))
+            assert plugins.status(key) == "Update available (v0.0.1)"
+            marker.write_bytes(original)
             if key == "utility":
                 support = target.parents[2] / "Synco"
                 module, logo = support / "synco_utility.py", support / "Synco.png"
@@ -290,6 +306,14 @@ def test_install(root):
         install.click()
         until(finished)
         assert state.text().startswith("Installed v") and remove.isEnabled()
+        receipt = plugins.record()
+        receipt["plugins"]["premiere"]["version"] = "0.0.1"
+        plugins.synco_state.write_json(plugins.synco_state.directory() / "plugins.json", receipt)
+        dialog.refresh()
+        assert dialog.update_all.isEnabled() and state.text().startswith("Update available")
+        dialog.update_all.click()
+        until(finished)
+        assert state.text().startswith("Installed") and not dialog.update_all.isEnabled()
         remove.click()
         until(finished)
         assert state.text() == "Not installed" and install.isEnabled()
@@ -480,6 +504,7 @@ def test_utility_window(outcome):
         polls.append(outcome)
         return dict(state=outcome, done=100 if outcome == "complete" else 37, result=result, message=outcome.title())
     client = Mock()
+    client.version = "0.0.1"
     client.request.side_effect = request
     def loop():
         assert items["Source"].values == ["Current timeline", "Selected clips", "Current bin"]
@@ -492,6 +517,7 @@ def test_utility_window(outcome):
                 events.Cancel.Clicked({})
             return not timer.active
         until(tick)
+        assert not items["VersionNotice"].Hidden
         assert "running" in polls and polls[-1] == outcome
         assert items["Sync"].Enabled and not items["Cancel"].Enabled
         if outcome == "complete":
@@ -643,7 +669,23 @@ def test_editors(node, base):
         app.project = null;
         assert.match(jsx.selection("selected"), /Open a Premiere project/);
     }
-    resolveTest().then(premiereTest).catch(e => {console.error(e);process.exitCode=1;});
+    async function versionNoticeTest() {
+        for (const name of ["DaVinci Resolve Studio", "Premiere Pro"]) {
+            let running = "0.1.1", focus;
+            const widgets = {};
+            const document = {querySelector: () => ({content:"0.1.1"}),
+                getElementById: id => widgets[id] ||= {}};
+            const window = {synco: {name, serviceVersion: async () => running},
+                addEventListener: (event, handler) => { if (event === "focus") focus = handler; }};
+            vm.runInNewContext(fs.readFileSync("./plugins/shared/panel.js", "utf8"), {window, document});
+            await focus();
+            assert.equal(widgets.versionNotice.hidden, true);
+            running = "0.1.2";
+            await focus();
+            assert.equal(widgets.versionNotice.hidden, false);
+        }
+    }
+    resolveTest().then(premiereTest).then(versionNoticeTest).catch(e => {console.error(e);process.exitCode=1;});
     """
     subprocess.run([node, "-e", script], cwd=base, check=True, timeout=10)
 
@@ -670,7 +712,8 @@ def test_bundle(root, bundle):
     with zipfile.ZipFile(package) as archive:
         plugins.check_package(archive)
         for name in plugins.SHARED:
-            assert archive.read(name) == (plugins.ROOT / "plugins/shared" / name).read_bytes()
+            assert archive.read(name) == (plugins.ROOT / "plugins/shared" / name).read_bytes().replace(\
+                b"@SYNCO_VERSION@", plugins.__version__.encode("ascii"))
     env = dict(os.environ, LOCALAPPDATA=str(root / "bundle-user"), SYNCO_CACHE_DIR=str(root / "bundle-cache"),
                APPDATA=str(root / "bundle-roaming"),
                PATH=str(Path(os.environ["SystemRoot"]) / "System32"))

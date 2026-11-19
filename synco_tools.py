@@ -721,6 +721,7 @@ def main():
         parser = argparse.ArgumentParser(prog="synco-cli plugins")
         action = parser.add_mutually_exclusive_group(required=True)
         action.add_argument("--install-detected", action="store_true", help="install plugins for detected editors")
+        action.add_argument("--update-installed", action="store_true", help="refresh already installed editor plugins")
         action.add_argument("--uninstall-all", action="store_true", help="remove plugins managed by this installation")
         action.add_argument("action", nargs="?", choices=("install", "uninstall", "status"))
         parser.add_argument("plugin", nargs="?", choices=LABELS)
@@ -728,7 +729,7 @@ def main():
         if args.action is None:
             if args.plugin:
                 parser.error("bulk actions do not take a plugin name")
-            return manage_plugins(args.install_detected)
+            return manage_plugins(args.install_detected or args.update_installed, args.update_installed)
         if args.plugin is None:
             parser.error(f"{args.action} requires a plugin name")
         try:

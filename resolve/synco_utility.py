@@ -183,6 +183,7 @@ class Service:
         self.folder = Path(os.environ["LOCALAPPDATA"]) / "Synco"
         self.install = install
         self.record = None
+        self.version = None
 
     def request(self, method, route, body=None):
         port, token = self.record["port"], self.record["token"]
@@ -203,7 +204,7 @@ class Service:
     def probe(self):
         try:
             self.record = json.loads((self.folder / "service.json").read_text(encoding="utf-8"))
-            self.request("GET", "/health")
+            self.version = self.request("GET", "/health")["version"]
             return True
         except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError, UtilityError):
             return False

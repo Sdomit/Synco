@@ -14,11 +14,14 @@ Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     $version = & $Python -c 'from synco_core import __version__; print(__version__)'
     if ($LASTEXITCODE) { throw 'Could not read synco_core.__version__.' }
-    foreach ($name in 'Synco.exe','synco-cli.exe','ffmpeg.exe','ffprobe.exe','LICENSE','THIRD_PARTY_NOTICES.txt','plugins/premiere/Synco.zxp') {
+    foreach ($name in 'Synco.exe','synco-cli.exe','ffmpeg.exe','ffprobe.exe','VERSION.txt','LICENSE','THIRD_PARTY_NOTICES.txt','plugins/premiere/Synco.zxp') {
         if (!(Test-Path -LiteralPath "dist/Synco/$name" -PathType Leaf)) { throw "Missing built payload: $name" }
     }
+    if ((Get-Content -LiteralPath 'dist/Synco/VERSION.txt' -Raw).Trim() -cne $version) {
+        throw 'The frozen payload version differs from the source. Run packaging/build.ps1.'
+    }
     $pluginHelp = & './dist/Synco/synco-cli.exe' plugins --help
-    if ($LASTEXITCODE -or !($pluginHelp -match '--install-detected')) {
+    if ($LASTEXITCODE -or !($pluginHelp -match '--update-installed')) {
         throw 'The built CLI lacks plugin support. Run packaging/build.ps1.'
     }
     $assets = New-Item -Type Directory -Force 'build/synco'
@@ -29,6 +32,8 @@ try {
     }
     & $Python packaging/make_icon.py --wizard $assets.FullName
     if ($LASTEXITCODE) { throw 'Could not render the wizard images.' }
+    & $Python packaging/installer_inventory.py dist/Synco packaging/released-files.txt build/synco/obsolete.iss
+    if ($LASTEXITCODE) { throw 'Could not generate installer upgrade inventory.' }
     & $compiler "/DSyncoVersion=$version" 'packaging/synco.iss'
     if ($LASTEXITCODE) { throw 'Inno Setup compilation failed.' }
 } finally {

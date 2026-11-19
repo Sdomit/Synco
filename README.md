@@ -37,6 +37,14 @@ The installer is unsigned. If SmartScreen shows **Windows protected your PC** wh
 
 For a portable installation, download **Synco-0.1.1-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
 
+## Updating
+
+Synco checks GitHub for a stable release on startup at most once a day. Change **Check for updates automatically** or **Include pre-releases** in **Edit > Preferences**. **Help > Check for updates now** checks immediately, including versions you previously skipped.
+
+Choose **Release notes** to review a release, **Later** to dismiss it, or **Skip this version** to hide it on future startups. **Download and install** saves Setup in `%LOCALAPPDATA%\Synco\updates`, verifies its SHA-256 checksum and asks you to close Synco before opening the normal installer wizard.
+
+For an existing installation, run Setup over the old version. It reuses your folder and installation scope, preserves projects, settings and cache, and refreshes installed editor plugins. Select the plugins task to add integrations for newly detected editors. Restart open editors after Setup finishes. **Plugins > Install editor plugins > Update all** retries outdated integrations. To stay portable, extract the new ZIP into a fresh folder and update installed plugins from that copy.
+
 ## Quick start
 
 ### Desktop app
@@ -137,7 +145,7 @@ Remove-Item Env:QT_QPA_PLATFORM
 .\packaging\build.ps1
 ```
 
-The build writes `dist/Synco/` and a versioned win64 ZIP. Run `python synco_app.py` to launch from source. Run `python docs/make_images.py` to regenerate the documentation images.
+The Windows build requires Inno Setup 6. It writes the portable folder, versioned ZIP, Setup wizard and `SHA256SUMS.txt` under `dist/`. Run `python synco_app.py` to launch from source. Run `python docs/make_images.py` to regenerate the documentation images. [Release instructions](RELEASING.md)
 
 ## Editor plugins
 

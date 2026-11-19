@@ -4,6 +4,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+- Added daily GitHub release checks, prerelease preferences, manual checks and verified installer downloads with progress and cancellation.
+- Windows Setup now removes obsolete packaged files during upgrades and refreshes installed editor plugins. Releases include SHA-256 checksums for Setup and the portable ZIP.
+- Added **Update all** to the Plugins dialog and version mismatch notices in Resolve and Premiere.
+
 ## [0.1.1] - 2026-11-19
 
 ### Fixed

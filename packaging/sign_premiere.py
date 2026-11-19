@@ -32,12 +32,15 @@ def build(tool=None, output=None, version=None):
         payload = temp / "extension"
         shutil.copytree(ROOT / "plugins/premiere/com.synco.premiere", payload)
         shutil.copytree(ROOT / "plugins/shared", payload, dirs_exist_ok=True)
+        manifest = payload / "CSXS/manifest.xml"
+        tree = ET.parse(manifest)
         if version:
-            manifest = payload / "CSXS/manifest.xml"
-            tree = ET.parse(manifest)
             tree.getroot().set("ExtensionBundleVersion", version)
             tree.find("ExtensionList/Extension").set("Version", version)
             tree.write(manifest, encoding="utf-8", xml_declaration=True)
+        panel_version = tree.getroot().attrib["ExtensionBundleVersion"]
+        page = payload / "index.html"
+        page.write_bytes(page.read_bytes().replace(b"@SYNCO_VERSION@", panel_version.encode("ascii")))
         password = secrets.token_hex(24)
         certificate = temp / "signing.p12"
         signed = temp / "Synco.zxp"

@@ -3,6 +3,7 @@ import ctypes
 from contextlib import suppress
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -92,11 +93,13 @@ def supported(key, version):
         v.startswith("26.") or v == "2026" for v in version.split(", ")))
 
 
-def manage_plugins(install):
-    action = "install" if install else "uninstall"
-    if install:
+def manage_plugins(install, update_installed=False):
+    action = "update" if update_installed else ("install" if install else "uninstall")
+    if update_installed:
+        keys = [key for key in LABELS if status(key).startswith("Update available")]
+    elif install:
         editors = detect()
-        keys = [key for key in ("premiere", "utility", "resolve") if supported(key, editors[key])]
+        keys = [key for key in ("premiere", "utility", "resolve") if supported(key, editors[key]) and not status(key).startswith("Installed")]
     else:
         # A portable copy or another installation may own the current integrations.
         state = record()
@@ -104,17 +107,29 @@ def manage_plugins(install):
     failed = False
     for key in keys:
         try:
-            apply(key, action)
-            print(f"{LABELS[key]} {action}ed.")
+            try:
+                apply(key, action)
+            except PanelFolderPermission:
+                if not update_installed:
+                    raise
+                apply(key, action, elevated=True)
+            past_tense = {"install": "installed", "update": "updated", "uninstall": "uninstalled"}[action]
+            print(f"{LABELS[key]} {past_tense}.")
         except (PermissionError, FileNotFoundError) as exc:
-            if key == "resolve" and install:
+            if key == "resolve" and install and not update_installed:
                 print(f"{LABELS[key]} skipped ({exc}). It can be installed later from Plugins > Install editor plugins.")
             else:
                 print(f"{LABELS[key]}: {exc}", file=sys.stderr)
                 failed = True
-        except (OSError, ValueError, RuntimeError, ET.ParseError, zipfile.BadZipFile) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, ET.ParseError, zipfile.BadZipFile) as exc:
             print(f"{LABELS[key]}: {exc}", file=sys.stderr)
             failed = True
+    if update_installed and keys and not failed:
+        folder = synco_state.directory()
+        with synco_state.exclusive(folder / "plugins.lock"):
+            state = record()
+            state["updatedBy"] = __version__
+            synco_state.write_json(folder / "plugins.json", state)
     return int(failed)
 
 
@@ -131,15 +146,17 @@ def status(key):
     previous = state["plugins"].get(key, {})
     if not target.exists() and (key != "utility" or not any(p.exists() for p in utility_files(target))):
         return "Not installed"
-    version = previous.get("version")
-    if key == "resolve":
-        node = target / "manifest.xml"
-        if node.is_file():
-            version = ET.parse(node).findtext("Plugin/Version")
-    if key == "premiere":
-        node = target / "CSXS/manifest.xml"
-        if node.is_file():
-            version = ET.parse(node).getroot().get("ExtensionBundleVersion")
+    version = None
+    try:
+        if key == "utility":
+            marker = re.search(r'^PLUGIN_VERSION = "([^"]+)"$', target.read_text(encoding="utf-8-sig"), re.MULTILINE)
+            version = marker[1] if marker else None
+        elif key == "resolve":
+            version = ET.parse(target / "manifest.xml").findtext("Plugin/Version")
+        else:
+            version = ET.parse(target / "CSXS/manifest.xml").getroot().get("ExtensionBundleVersion")
+    except (OSError, UnicodeError, ET.ParseError):
+        pass  # An incomplete installation still needs attention in the Plugins dialog.
     required = {"resolve": (*RESOLVE_FILES, *SHARED, "WorkflowIntegration.node"),
                 "premiere": (*PREMIERE_FILES, "META-INF/signatures.xml"), "utility": ()}
     files = utility_files(target) if key == "utility" else (target / f for f in required[key])
@@ -181,6 +198,8 @@ def stage(key, staged):
         package.write_text(json.dumps(dict(metadata, version=__version__), indent=2), encoding="utf-8")
         for name in SHARED:
             shutil.copyfile(ROOT / "plugins/shared" / name, staged / name)
+        page = staged / "index.html"
+        page.write_bytes(page.read_bytes().replace(b"@SYNCO_VERSION@", __version__.encode("ascii")))
         shutil.copyfile(native, staged / native.name)
     else:
         with zipfile.ZipFile(signed_package()) as archive:
@@ -254,7 +273,14 @@ def change_utility(script, action):
         backups, installed = {}, []
         if action == "install":
             for path, source in files.items():
-                shutil.copyfile(source, stage / path.name)
+                staged = stage / path.name
+                if path == script:
+                    code = source.read_text(encoding="utf-8")
+                    start = code.index('PLUGIN_VERSION = "')
+                    end = code.index("\n", start)
+                    staged.write_text(code[:start] + f'PLUGIN_VERSION = "{__version__}"' + code[end:], encoding="utf-8")
+                else:
+                    shutil.copyfile(source, staged)
             support.mkdir(parents=True, exist_ok=True)
         try:
             for path in files:
@@ -297,13 +323,17 @@ def elevated_copy(action):
 
 
 def apply(key, action, elevated=False):
-    if key not in LABELS or action not in ("install", "uninstall") or elevated and key != "resolve":
+    if key not in LABELS or action not in ("install", "update", "uninstall") or elevated and key != "resolve":
         raise ValueError("Unknown plugin operation")
     cli = cli_path()
-    if action == "install" and not cli.is_file():
+    if action != "uninstall" and not cli.is_file():
         raise FileNotFoundError("Open Synco.exe from the complete extracted release, including synco-cli.exe.")
     folder = synco_state.directory()
     with synco_state.exclusive(folder / "plugins.lock"):
+        if action == "update":
+            if not status(key).startswith("Update available"):
+                return
+            action = "install"
         state = record()
         previous = dict(state, plugins=state["plugins"].copy())
         if action == "uninstall":

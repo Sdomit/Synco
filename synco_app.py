@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
 import os
 import re
 import subprocess
@@ -889,7 +890,9 @@ def section(title, glyph):
 
 class WorkerSignals(QObject):
     locate = Signal(object, object)
-    release = Signal(str, str, str)
+    release = Signal(object, str, bool, bool)
+    download_progress = Signal(int)
+    downloaded = Signal(object, str)
     progress = Signal(float, float, str)
     finished = Signal(object, str)
     job = Signal(str, str)
@@ -1150,7 +1153,12 @@ class SyncoApp(QMainWindow):
         self.progress_timer.timeout.connect(self.flush_progress)
         self.signals = WorkerSignals(self)
         self.signals.locate.connect(self.answer_locate)
-        self.signals.release.connect(self.show_update)
+        self.checking_release = False
+        self.manual_update_check = False
+        self.update_banner = self.download_cancel = None
+        self.signals.release.connect(self.checked_release)
+        self.signals.download_progress.connect(self.download_progress_changed)
+        self.signals.downloaded.connect(self.download_finished)
         self.signals.progress.connect(self.on_progress)
         self.signals.finished.connect(self.worker_finished)
         self.setWindowTitle("Synco")
@@ -1243,8 +1251,9 @@ class SyncoApp(QMainWindow):
         def editor_plugins():
             from synco_plugin_dialog import PluginDialog
             PluginDialog(self).exec()
-        action(plugins, "Install editor plugins...", editor_plugins)
+        self.plugins_action = action(plugins, "Install editor plugins...", editor_plugins)
         help_menu = bar.addMenu("&Help")
+        action(help_menu, "Check for updates now", lambda: self.check_updates(manual=True))
         action(help_menu, "About Synco", lambda: QMessageBox.about(
             self, "About Synco", f"Synco {synco_core.__version__}\nSynchronizes camera and recorder clips by audio."))
         action(help_menu, "Keyboard shortcuts", lambda: QMessageBox.information(
@@ -2000,31 +2009,177 @@ class SyncoApp(QMainWindow):
                             f"{groups} group{'s' if groups != 1 else ''}")
         self.update_controls()
 
-    def check_updates(self):
-        feed = self.settings.value("updateUrl", "", type=str).strip()
-        if not feed or not self.settings.value("checkUpdates", False, type=bool):
+    def startup_updates(self):
+        settings = self.settings
+        if not settings.contains("updateNotice") and settings.value("checkUpdates", True, type=bool):
+            self.statusBar().showMessage("Synco contacts github.com only to read the latest release version.", 15000)
+            settings.setValue("updateNotice", True)
+        previous = settings.value("lastAppVersion")
+        if previous != synco_core.__version__ and os.name == "nt":
+            import synco_plugins as plugins
+            try:
+                states = [plugins.status(k) for k in plugins.LABELS]
+                changed = plugins.record().get("updatedBy") == synco_core.__version__
+                if any(state.startswith("Update available") for state in states):
+                    message = "Editor plugins need updating"
+                elif changed or (previous and any(state.startswith("Installed") for state in states)):
+                    message = "Editor plugins were updated. Restart open editors."
+                else:
+                    message = ""
+                if message:
+                    banner = self.top_banner("Editor plugins")
+                    banner.addWidget(QLabel(message))
+                    banner.addWidget(button("Plugins", self.plugins_action.trigger))
+                    banner.addWidget(button("Dismiss", banner.deleteLater))
+                settings.setValue("lastAppVersion", synco_core.__version__)
+            except (OSError, ValueError) as exc:
+                logging.warning("Could not inspect editor plugins: %s", exc)
+        self.check_updates()
+
+    def top_banner(self, title):
+        bar = QToolBar(title, self)
+        bar.setMovable(False)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, bar)
+        return bar
+
+    def check_updates(self, manual=False):
+        settings = self.settings
+        if self.download_cancel is not None:
             return
-
+        if self.checking_release:
+            self.manual_update_check |= manual
+            if manual:
+                self.statusBar().showMessage("Checking GitHub for updates...")
+            return
+        if not manual and not settings.value("checkUpdates", True, type=bool):
+            return
+        previews = settings.value("includePre", False, type=bool)
+        cache = "updatePreview/" if previews else "updateStable/"
+        now = int(time.time())
+        last = settings.value(cache + "time", 0, type=int)
+        if not manual and 0 <= now - last < synco_update.DAY:
+            try:
+                self.show_update(json.loads(settings.value(cache + "result", "null")))
+            except (ValueError, KeyError, TypeError):
+                logging.warning("Invalid cached update metadata")
+            return
+        self.checking_release = True
+        settings.setValue(cache + "time", now)
+        if manual:
+            self.statusBar().showMessage("Checking GitHub for updates...")
         def fetch():
-            release = synco_update.check_update(feed, synco_core.__version__)
-            if release:
-                try:
-                    self.signals.release.emit(*release)
-                except RuntimeError:
-                    pass  # The user closed the window during the request.
-
+            release, error = None, ""
+            try:
+                release = synco_update.check_update(synco_core.__version__, previews)
+            except Exception as exc:
+                error = str(exc)
+            try:
+                self.signals.release.emit(release, error, previews, manual)
+            except RuntimeError:
+                pass  # Window closed while the request was in flight.
         threading.Thread(target=fetch, name="Synco update check", daemon=True).start()
 
-    def show_update(self, version, url, notes):
-        banner = QToolBar("Update available", self)
-        banner.setMovable(False)
-        message = QLabel(f"Synco {version} is available.")
-        message.setTextFormat(Qt.PlainText)
-        message.setToolTip(f"<pre>{escape(notes)}</pre>" if notes else "")
-        banner.addWidget(message)
-        banner.addWidget(button("Download", lambda: QDesktopServices.openUrl(QUrl(url))))
-        banner.addWidget(button("Dismiss", banner.deleteLater))
-        self.addToolBar(Qt.BottomToolBarArea, banner)
+    def checked_release(self, release, error, previews, manual):
+        self.checking_release = False
+        manual = manual or self.manual_update_check
+        self.manual_update_check = False
+        channel_changed = previews != self.settings.value("includePre", False, type=bool)
+        if error:
+            if channel_changed:
+                self.check_updates(manual)
+            elif manual:
+                self.statusBar().showMessage("Update check failed: " + error, 10000)
+            else:
+                logging.info("Automatic update check failed: %s", error)
+            return
+        cache = "updatePreview/" if previews else "updateStable/"
+        self.settings.setValue(cache + "result", json.dumps({"tag": release["tag"]} if release else None))
+        if channel_changed:
+            self.check_updates(manual)
+            return
+        if manual or self.settings.value("checkUpdates", True, type=bool):
+            self.show_update(release, manual)
+        if manual:
+            self.statusBar().showMessage("Update check complete." if release else "Synco is up to date.", 8000)
+
+    def dismiss_update(self):
+        if self.update_banner:
+            self.removeToolBar(self.update_banner)
+            self.update_banner.deleteLater()
+            self.update_banner = None
+
+    def show_update(self, release, manual=False):
+        self.dismiss_update()
+        if not release:
+            return
+        tag = release["tag"]
+        if not isinstance(tag, str):
+            raise ValueError("Invalid release tag")
+        version = tag.removeprefix("v")
+        if (synco_update.version_number(tag) <= synco_update.version_number(synco_core.__version__)
+                or not manual and version == self.settings.value("skipVersion")):
+            return
+        banner = self.update_banner = self.top_banner("Update available")
+        banner.addWidget(QLabel(f"Synco {version} is available"))
+        banner.addWidget(button("Release notes", lambda: QDesktopServices.openUrl(QUrl(f"{synco_update.REPO}/releases/tag/{tag}"))))
+        banner.addWidget(button("Download and install", lambda: self.download_update(release)))
+        banner.addWidget(button("Later", self.dismiss_update))
+        def skip():
+            self.settings.setValue("skipVersion", version)
+            self.dismiss_update()
+        banner.addWidget(button("Skip this version", skip))
+
+    def download_update(self, release):
+        if self.download_cancel is not None:
+            return
+        from PySide6.QtWidgets import QProgressDialog
+        previews = self.settings.value("includePre", False, type=bool)
+        cancel = self.download_cancel = threading.Event()
+        self.download_dialog = QProgressDialog("Downloading Synco installer...", "Cancel", 0, 100, self)
+        self.download_dialog.setWindowTitle("Synco update")
+        self.download_dialog.setAutoClose(False)
+        self.download_dialog.setAutoReset(False)
+        self.download_dialog.canceled.connect(cancel.set)
+        self.download_dialog.show()
+        def work():
+            result, error = None, ""
+            try:
+                folder = Path(os.environ["LOCALAPPDATA"]) / "Synco/updates"
+                # Fetch authoritative asset metadata even when the banner came from settings.
+                current = synco_update.release_by_tag(release["tag"], synco_core.__version__, previews)
+                result = synco_update.download(current, folder, cancel, self.signals.download_progress.emit)
+            except Exception as exc:
+                error = str(exc)
+            try:
+                self.signals.downloaded.emit(result, error)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, name="Synco installer download", daemon=False).start()
+
+    def download_progress_changed(self, percent):
+        if self.download_cancel is not None:
+            self.download_dialog.setValue(percent)
+
+    def download_finished(self, result, error):
+        cancelled = self.download_cancel.is_set()
+        self.download_dialog.deleteLater()
+        self.download_cancel = None
+        if error or cancelled:
+            self.statusBar().showMessage("Download cancelled." if cancelled else error, 15000)
+            return
+        if QMessageBox.question(self, "Synco update", "Close Synco and open the verified installer?") != QMessageBox.Yes:
+            return
+        if self.busy:
+            self.statusBar().showMessage("Finish the current operation before installing the update.", 10000)
+            return
+        try:
+            with synco_update.verified_installer(*result) as installer:
+                if self.close():
+                    os.startfile(installer)
+        except (OSError, ValueError) as exc:
+            self.show()
+            QMessageBox.warning(self, "Synco update", str(exc))
 
     def preferences(self):
         dialog = QDialog(self)
@@ -2090,20 +2245,25 @@ class SyncoApp(QMainWindow):
             layout.addRow(label, box)
         minimum.valueChanged.connect(lambda v: maximum.setMinimum(v))
         maximum.setMinimum(minimum.value())
-        updates = QCheckBox("Check for updates")
-        updates.setChecked(self.settings.value("checkUpdates", False, type=bool))
-        feed = QLineEdit(self.settings.value("updateUrl", "", type=str))
-        feed.setEnabled(updates.isChecked())
-        updates.toggled.connect(feed.setEnabled)
+        updates = QCheckBox("Check for updates automatically")
+        updates.setChecked(self.settings.value("checkUpdates", True, type=bool))
+        previews = QCheckBox("Include pre-releases")
+        previews.setChecked(self.settings.value("includePre", False, type=bool))
         layout.addRow(updates)
-        layout.addRow("Update feed URL", feed)
+        layout.addRow(previews)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
         if dialog.exec() == QDialog.Accepted:
+            channel_changed = previews.isChecked() != self.settings.value("includePre", False, type=bool)
+            enabled_now = updates.isChecked() and not self.settings.value("checkUpdates", True, type=bool)
+            if channel_changed or not updates.isChecked():
+                self.dismiss_update()
             self.settings.setValue("checkUpdates", updates.isChecked())
-            self.settings.setValue("updateUrl", feed.text().strip())
+            self.settings.setValue("includePre", previews.isChecked())
+            if enabled_now or (channel_changed and updates.isChecked()):
+                self.check_updates()
             if not folder.isReadOnly():
                 self.settings.setValue("cacheFolder", str(selected()))
             self.settings.setValue("cacheGB", limit.value())
@@ -2319,6 +2479,8 @@ class SyncoApp(QMainWindow):
             self.setEnabled(False)
             event.ignore()
             return
+        if self.download_cancel is not None:
+            self.download_cancel.set()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
         self.clear_autosave()
@@ -2741,14 +2903,7 @@ def main():
     window = SyncoApp(restore=not demo)
     window.show()
     if not demo:
-        if window.settings.value("checkUpdates", False, type=bool):
-            log_dir = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "Synco"
-            try:
-                log_dir.mkdir(parents=True, exist_ok=True)
-                logging.basicConfig(filename=log_dir / "updates.log", encoding="utf-8")
-            except OSError:
-                pass
-        window.check_updates()
+        window.startup_updates()
     if args and not demo:
         app.processEvents()  # Finish startup recovery before opening command-line inputs.
     if demo:

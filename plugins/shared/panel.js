@@ -3,6 +3,13 @@ const ui = id => document.getElementById(id);
 const host = window.synco;
 let context, groups, active, returnTo, busy = false, stopping = false;
 
+const panelVersion = document.querySelector('meta[name="synco-version"]').content;
+async function checkVersion() {
+    try {
+        ui("versionNotice").hidden = await host.serviceVersion() === panelVersion;
+    } catch (_) { /* The local service starts on demand. */ }
+}
+
 function controls() {
     ui("back").disabled = busy;
     ui("load").disabled = busy;
@@ -85,13 +92,15 @@ async function run(kind) {
     } catch (error) {
         ui("status").textContent = error.message;
     } finally {
-        if (active) host.release(active);
+        if (active) { host.release(active); checkVersion(); }
         active = null;
         busy = false;
         controls();
     }
 }
 if (host) {
+    checkVersion();
+    window.addEventListener("focus", checkVersion);
     const sequence = host.name === "Premiere Pro";
     ui("timelineLabel").textContent = sequence ? "Active sequence" : "Current timeline";
     ui("title").textContent = sequence ? "Sync active sequence" : "Sync current timeline";

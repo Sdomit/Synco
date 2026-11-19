@@ -32,13 +32,33 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
           $bin = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.0.2-full_build/bin'
           "SYNCO_FFMPEG_DIR=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Build the Windows ZIP
+      - name: Locate Inno Setup
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Install Inno Setup 6 on the release runner.' }
+          "SYNCO_ISCC=$compiler" >> $env:GITHUB_ENV
+      - name: Build the Windows release
         shell: pwsh
         run: .\packaging\build.ps1
+      - name: Verify release version and file inventory
+        shell: pwsh
+        run: |
+          $version = python -c "from synco_core import __version__; print(__version__)"
+          if ("v$version" -cne $env:GITHUB_REF_NAME) { throw 'Tag does not match the app version.' }
+          python packaging/installer_inventory.py dist/Synco packaging/released-files.txt build/synco/obsolete.iss --record
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --exit-code -- packaging/released-files.txt
       - name: Exercise the bundled panel and CLI
         run: python test_plugins.py --bundle dist/Synco
-      - name: Upload the Windows ZIP
+      - name: Test installer upgrade
+        run: python test_distribution.py
+      - name: Publish Windows artifacts
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Synco-*-win64.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/Synco-*-Setup.exe
+            dist/Synco-*-win64.zip
+            dist/SHA256SUMS.txt
           fail_on_unmatched_files: true

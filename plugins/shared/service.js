@@ -34,6 +34,11 @@ function request(record, method, route, body) {
     });
 }
 
+exports.serviceVersion = async () => {
+    const health = await request(await read("service.json"), "GET", "/health");
+    return health.version;
+};
+
 async function connect() {
     async function probe() {
         const record = await read("service.json");

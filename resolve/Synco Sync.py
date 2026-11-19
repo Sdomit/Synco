@@ -21,6 +21,7 @@ finally:
     sys.path.pop(0)
 
 # Optional overrides for a manual install or a Resolve edition without UIManager.
+PLUGIN_VERSION = "0.1.1"
 SYNCO_INSTALL = None
 CONSOLE_SOURCE = "timeline"  # "timeline", "selected", or "bin"
 CONSOLE_SEQUENCE = ""        # Default: current timeline/project name + " - Synced"
@@ -87,6 +88,7 @@ class Window:
         self.win = dispatcher.AddWindow({"ID": "SyncoSync", "WindowTitle": "Synco Sync",
                                          "Geometry": [200, 180, 420, 320]}, ui.VGroup([
             ui.Label({"Text": header}),
+            ui.Label({"ID": "VersionNotice", "Text": "Synco was updated - reinstall the plugin from Synco > Plugins.", "Hidden": True}),
             ui.HGroup([ui.Label({"Text": "Source"}), ui.ComboBox({"ID": "Source"})]),
             ui.HGroup([ui.Label({"Text": "Sequence name"}), ui.LineEdit({"ID": "Sequence"})]),
             ui.HGroup([ui.Label({"Text": "Track layout"}), ui.ComboBox({"ID": "Layout"})]),
@@ -107,6 +109,8 @@ class Window:
         dispatcher.On.Timeout = self.poll
         self.controls(False)
         self.worker = ThreadPoolExecutor(max_workers=1)
+        self.version_probe = self.worker.submit(service.probe)
+        self.timer.Start()
 
     def refresh_source(self, event=None):
         try:
@@ -152,6 +156,11 @@ class Window:
             self.status(str(exc))
 
     def poll(self, event):
+        if self.version_probe.done():
+            version = self.service.version
+            self.items["VersionNotice"].Hidden = not isinstance(version, str) or version == PLUGIN_VERSION
+            if not self.job:
+                self.timer.Stop()
         if not self.job or not self.pending.done():
             return
         try:

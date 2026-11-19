@@ -32,11 +32,16 @@ class PluginDialog(QDialog):
             state = QLabel()
             install = QPushButton()
             remove = QPushButton("Uninstall")
-            install.clicked.connect(lambda checked=False, k=key: self.start(k, "install"))
+            install.clicked.connect(lambda checked=False, k=key: self.start(k, "update" if k in self.outdated() else "install"))
             remove.clicked.connect(lambda checked=False, k=key: self.start(k, "uninstall"))
             for column, widget in enumerate((label, state, install, remove)):
                 grid.addWidget(widget, row, column)
             self.rows[key] = state, install, remove
+        self.queue = []
+        self.errors = []
+        self.update_all = QPushButton("Update all")
+        self.update_all.clicked.connect(self.start_all)
+        layout.addWidget(self.update_all)
         self.progress = QProgressBar()
         self.progress.hide()
         layout.addWidget(self.progress)
@@ -53,8 +58,18 @@ class PluginDialog(QDialog):
             label.setText(state)
             install.setText("Update" if installed else "Install")
             version = self.editors[key]
-            install.setEnabled(not self.busy and plugins.supported(key, version) and not state.startswith("Installed"))
+            install.setEnabled(not self.busy and (installed or plugins.supported(key, version)) and not state.startswith("Installed"))
             remove.setEnabled(not self.busy and installed)
+        self.update_all.setEnabled(not self.busy and bool(self.outdated()))
+
+    def outdated(self):
+        return [key for key, (label, _, _) in self.rows.items() if label.text().startswith("Update available")]
+
+    def start_all(self):
+        self.errors.clear()
+        self.queue = self.outdated()
+        if self.queue:
+            self.start(self.queue.pop(0), "update")
 
     def start(self, key, action, elevated=False):
         self.busy = True
@@ -81,7 +96,13 @@ class PluginDialog(QDialog):
             if answer == QMessageBox.StandardButton.Yes:
                 self.start(key, action, True)
                 return
-        self.message.setText(str(error) if error else "Done. Restart the editor to apply the change.")
+        if error:
+            self.errors.append(f"{plugins.LABELS[key]}: {error}")
+        if self.queue:
+            self.start(self.queue.pop(0), "update")
+            return
+        self.message.setText("\n".join(self.errors) or "Done. Restart the editor to apply the change.")
+        self.errors.clear()
         self.refresh()
 
     def reject(self):

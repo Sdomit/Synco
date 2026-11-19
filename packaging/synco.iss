@@ -2,8 +2,16 @@
   #error Pass /DSyncoVersion from packaging/build_installer.ps1
 #endif
 
+#ifndef SyncoId
+  #define SyncoId "{E2EF4072-80EB-4AFE-860F-42B100DAEF56}"
+#endif
+
 [Setup]
-AppId={{E2EF4072-80EB-4AFE-860F-42B100DAEF56}
+AppId={{#SyncoId}
+CloseApplications=yes
+RestartApplications=no
+UsePreviousAppDir=yes
+UsePreviousPrivileges=yes
 AppName=Synco
 AppVersion={#SyncoVersion}
 AppPublisher=Synco contributors
@@ -29,23 +37,47 @@ SolidCompression=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"
-Name: "plugins"; Description: "Install editor plugins after setup"
+Name: "plugins"; Description: "Install plugins for newly detected editors"; Flags: unchecked checkedonce
 
 [Files]
 Source: "..\dist\Synco\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+#include "..\build\synco\obsolete.iss"
 
 [Icons]
 Name: "{group}\Synco"; Filename: "{app}\Synco.exe"
 Name: "{group}\Uninstall Synco"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Synco"; Filename: "{app}\Synco.exe"; Tasks: desktopicon
 
+[Messages]
+FinishedLabel=Setup has finished installing [name] on your computer. Restart any open editors to load updated Synco plugins.
+FinishedLabelNoIcons=Setup has finished installing [name] on your computer. Restart any open editors to load updated Synco plugins.
+
 [Run]
+Filename: "{app}\synco-cli.exe"; Parameters: "plugins --update-installed"; Check: Upgrading; StatusMsg: "Updating installed editor plugins..."; Flags: runhidden runasoriginaluser
 Filename: "{app}\synco-cli.exe"; Parameters: "plugins --install-detected"; Tasks: plugins; StatusMsg: "Installing plugins for detected editors..."; Flags: runhidden runasoriginaluser
 Filename: "{app}\Synco.exe"; Description: "Launch Synco"; Flags: postinstall nowait skipifsilent
 
 [Code]
 var
-  PluginsSelected, CacheSelected: Boolean;
+  PluginsSelected, CacheSelected, PreviousInstall: Boolean;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PreviousDir: String;
+begin
+  PreviousInstall := RegQueryStringValue(HKA,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SyncoId}_is1',
+    'InstallLocation', PreviousDir) and
+    (CompareText(AddBackslash(PreviousDir), AddBackslash(WizardDirValue)) = 0);
+  Result := '';
+end;
+
+function Upgrading: Boolean;
+begin
+  Result := PreviousInstall;
+end;
 
 procedure RunCleanup(const Arguments: String);
 var

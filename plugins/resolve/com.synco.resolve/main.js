@@ -27,6 +27,7 @@ app.whenReady().then(() => {
     window.webContents.on("will-navigate", event => event.preventDefault());
     window.webContents.setWindowOpenHandler(() => ({action: "deny"}));
     const handlers = {
+        serviceVersion: service.serviceVersion,
         selection: async mode => source(await project(), mode),
         restore: async context => restore(await project(), context),
         openTimeline: async (context, job, duplicate) => {
