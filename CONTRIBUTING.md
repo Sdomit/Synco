@@ -30,4 +30,4 @@ Keep functions compact and follow the surrounding code style. Use descriptive na
 
 ## Issues and pull requests
 
-Use the relevant [issue template](https://github.com/Sdomit/synco/issues/new/choose). Include reproducible steps and a redacted sync report if available. For a pull request, summarize the change, link any related issue, and list the tests you ran.
+Use the relevant [issue template](https://github.com/Sdomit/Synco/issues/new/choose). Include reproducible steps and a redacted sync report if available. For a pull request, summarize the change, link any related issue, and list the tests you ran.

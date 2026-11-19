@@ -1,14 +1,14 @@
 <p align="center"><img src="docs/images/banner.png" alt="Synco: sync every camera to your recorder" width="100%"></p>
 
 <p align="center">
-  <a href="https://github.com/Sdomit/synco/releases"><img src="https://img.shields.io/github/v/release/Sdomit/synco?display_name=tag" alt="Latest release"></a>
+  <a href="https://github.com/Sdomit/Synco/releases"><img src="https://img.shields.io/github/v/release/Sdomit/Synco?display_name=tag" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D4" alt="Windows 10 and 11 x64">
   <img src="https://img.shields.io/badge/python-3.11-3776AB" alt="Python 3.11">
   <a href="#supported-formats"><img src="https://img.shields.io/badge/formats-XML%20%7C%20FCPXML%20%7C%20EDL%20%7C%20AAF%20%7C%20OTIO-16826C" alt="XML, FCPXML, EDL, AAF and OTIO"></a>
 </p>
 
-<p align="center"><b><a href="https://github.com/Sdomit/synco/releases/latest">Download for Windows</a></b> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#supported-formats">Formats</a> &nbsp;·&nbsp; <a href="#how-it-works">How it works</a></p>
+<p align="center"><b><a href="https://github.com/Sdomit/Synco/releases/latest">Download for Windows</a></b> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#supported-formats">Formats</a> &nbsp;·&nbsp; <a href="#how-it-works">How it works</a></p>
 
 ![Synco showing the wedding demo with a multicam viewer and waveform timeline](docs/images/hero.png)
 
@@ -31,7 +31,7 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-Download `Synco-0.1.0-win64.zip` from [GitHub Releases](https://github.com/Sdomit/synco/releases). Extract the entire ZIP on Windows 10 or 11 x64. No installation is needed.
+Download `Synco-0.1.0-win64.zip` from [GitHub Releases](https://github.com/Sdomit/Synco/releases). Extract the entire ZIP on Windows 10 or 11 x64. No installation is needed.
 
 The ZIP contains `Synco.exe`, `synco-cli.exe`, the Python and Qt runtime files, FFmpeg and FFprobe, the licence and third-party notices, and the offline editor plugin payloads.
 

@@ -20,5 +20,5 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Automation** includes CLI watch and batch jobs, job logs and archiving, and a Resolve Media Pool utility.
 - **Windows distribution** includes a portable x64 ZIP with desktop and console executables, bundled FFmpeg tools and an opt-in update check.
 
-[Unreleased]: https://github.com/Sdomit/synco/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/Sdomit/synco/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Sdomit/Synco/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Sdomit/Synco/releases/tag/v0.1.0
