@@ -8,7 +8,8 @@ if (window.cep_node) {
         return new Promise((resolve, reject) => {
             window.__adobe_cep__.evalScript(script, value => {
                 if (typeof value !== "string" || !value.startsWith("ok\n"))
-                    reject(new Error((value || "Premiere did not respond").replace(/^error\n/, "")));
+                    reject(new Error(typeof value === "string" && value.startsWith("error\n") ?
+                        value.slice(6) : "Premiere did not respond. Reopen the panel and try again."));
                 else resolve(value.slice(3));
             });
         });
@@ -16,11 +17,18 @@ if (window.cep_node) {
     // Encode arguments as URI components before embedding them in ExtendScript literals.
     const argument = value => JSON.stringify(encodeURIComponent(value));
     window.synco = {name: "Premiere Pro", ...service,
-        async selection() {
-            const [project, ...files] = (await evaluate("SyncoPanel.selection()")).split("\n");
-            return {project: decodeURIComponent(project), paths: [...new Set(files.map(decodeURIComponent))]};
+        async selection(mode) {
+            const [project, name, skipped, ...rows] = (await evaluate("SyncoPanel.selection(" + argument(mode) + ")")).split("\n");
+            const paths = [], hints = {};
+            for (const row of rows) {
+                const [path, hint] = row.split("\t").map(decodeURIComponent);
+                paths.push(path);
+                if (hint) hints[path] = hint;
+            }
+            return {project: decodeURIComponent(project), name: decodeURIComponent(name), paths, hints,
+                warnings: Number(skipped) ? ["Skipped " + skipped + " offline or unavailable items."] : []};
         },
-        openTimeline: async (project, job) => evaluate("SyncoPanel.openTimeline(" +
-            argument(project) + "," + argument(await service.timeline(job)) + ")")
+        openTimeline: async (context, job) => evaluate("SyncoPanel.openTimeline(" +
+            argument(context.project) + "," + argument(await service.timeline(job)) + "," + argument(context.name) + ")")
     };
 }

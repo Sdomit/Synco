@@ -26,12 +26,19 @@ def validate(body, grouping):
     if any(not isinstance(p, str) or not Path(p).is_absolute() or "\0" in p for p in paths):
         raise ValueError("Expected absolute media paths")
     body["paths"] = list(dict.fromkeys(paths))
+    hints = body.get("hints", {})
+    if not isinstance(hints, dict) or hints.keys() - set(paths) or any(
+            not isinstance(label, str) or not label.strip() for label in hints.values()):
+        raise ValueError("Expected source track hints for the selected files")
     if grouping:
         return
     if any(Path(p).suffix.lower() not in core.MEDIA_EXTS for p in paths):
         raise ValueError("Unsupported media format")
     if body.get("format", "xml") not in [ext[1:] for ext, _ in core.EXPORTERS.values()]:
         raise ValueError("Unknown timeline format")
+    if body.get("layout", "all") not in ("devices", "all") or (
+            body.get("layout") == "devices" and body.get("format", "xml") != "xml"):
+        raise ValueError("Choose a supported track layout")
     for key in ("groups", "names"):
         mapping = body.get(key, {})
         if not isinstance(mapping, dict) or any(not isinstance(v, str) or not v.strip() for v in mapping.values()):
@@ -43,6 +50,49 @@ def validate(body, grouping):
         raise ValueError("Frame rate must be between 0 and 240")
     if not isinstance(body.get("sequence", ""), str):
         raise ValueError("Expected a sequence name")
+
+
+def apply_track_hints(infos, hints):
+    # A tagged clip identifies its track mates unless multiple devices share that track.
+    labels = {}
+    for info in infos:
+        hint = hints.get(Path(info["path"]))
+        if hint and any(info.get(k) for k in ("make", "model", "serial")):
+            labels.setdefault(hint, set()).add(info["group"])
+    for info in infos:
+        hint = hints.get(Path(info["path"]))
+        if hint and not any(info.get(k) for k in ("make", "model", "serial")):
+            known = labels.get(hint, set())
+            info["group"] = next(iter(known)) if len(known) == 1 else hint
+
+
+def export_device_xml(results, directory, sequence, fps, hints, progress):
+    # A file used only on an audio track contributes sound even when it has a picture stream.
+    # Keep the actual media description in the XML file reference.
+    by_path = {r["path"]: r for r in results}
+    plan = [dict(r, info=dict(r["info"], has_video=False))
+            if hints.get(Path(r["path"]), "").startswith("Audio ") and r["info"].get("has_audio")
+            else r for r in results]
+    labels = core.device_labels(r["group"] for r in results)
+    tracks, groups = [], set()
+    for track in core.build_tracks(plan, fps, drift_fix=True):
+        if not track["clips"]:
+            continue
+        first = track["clips"][0]["result"]
+        if track["kind"] == "audio" and (first["info"]["has_video"] or track["channel"] != 1):
+            continue
+        group = track["group"]
+        if group in groups:
+            raise ValueError(f"'{labels[group]}' needs more than one track. Adjust its device assignments "
+                             "or choose All audio channels and lanes.")
+        groups.add(group)
+        track["name"] = labels[group]
+        for edit in track["clips"]:
+            edit["result"] = by_path[edit["result"]["path"]]
+        tracks.append(track)
+    target = directory / "sequence.xml"
+    core.export_xmeml(results, target, fps, seq_name=sequence, _tracks=tracks, progress=progress)
+    return target, tracks
 
 
 class Job:
@@ -91,12 +141,18 @@ class Job:
             infos, failures = tools.read_media(paths, progress=self.stage(0, 99 if grouping else 12))
             if len(paths) < len(body["paths"]):
                 failures.append(f"Skipped {len(body['paths']) - len(paths)} unsupported items.")
+            infos = [info for info in infos if not info.get("error")]
+            if not infos:
+                raise ValueError("No readable media. Relink offline files and read the source again.")
+            hints = {Path(p): label for p, label in body.get("hints", {}).items()}
+            apply_track_hints(infos, hints)
             groups = tools._groups(infos)
             if grouping:
                 labels = core.device_labels(groups.values())
-                result = dict(groups={str(p): labels[g] for p, g in groups.items()}, warnings=failures)
+                result = dict(groups={str(p): labels[g] for p, g in groups.items()},
+                              hints={str(p): hints[p] for p in groups if p in hints}, warnings=failures)
             else:
-                groups.update({Path(p): g for p, g in body.get("groups", {}).items()})
+                groups.update({Path(p): g for p, g in body.get("groups", {}).items() if Path(p) in groups})
                 results = core.sync(groups, groups=groups, metadata=infos, detailed_progress=True,
                                     progress=self.stage(12, 82), **synco_cache.preferences())
                 clips = [dict(path=str(r["path"]), status=clip_status(r), start=r["start"],
@@ -107,11 +163,20 @@ class Job:
                     self.update(result=dict(timeline_path=None, files=[], summary=summary.strip(), clips=clips))
                     raise ValueError(summary.strip())
                 output.mkdir(parents=True)
-                files = tools.sequence_entries(results, output, body.get("sequence") or tools.DEFAULT_SEQUENCE,
-                                               body.get("fps") or tools.auto_fps(results),
-                                               [body.get("format", "xml")], names=body.get("names"),
-                                               progress=self.stage(94, 5))
-                result = dict(timeline_path=str(files[0][0]), files=[str(f[0]) for f in files],
+                fps = body.get("fps") or tools.auto_fps(results)
+                sequence = body.get("sequence") or tools.DEFAULT_SEQUENCE
+                progress = self.stage(94, 5)
+                if body.get("layout") == "devices":
+                    path, tracks = export_device_xml(results, output, sequence, fps, hints, progress)
+                    paths = [str(path)]
+                else:
+                    files = tools.sequence_entries(results, output, sequence, fps, [body.get("format", "xml")],
+                                                   names=body.get("names"), progress=progress)
+                    paths = [str(entry[0]) for entry in files]
+                    tracks = core.build_tracks(results, fps, drift_fix=True)
+                track_names = {kind: [body.get("names", {}).get(t["id"], t["name"]) for t in tracks
+                                      if t["kind"] == kind] for kind in ("video", "audio")}
+                result = dict(track_names=track_names, timeline_path=paths[0], files=paths,
                               summary=f"Placed {placed} of {len(clips)} clips.", clips=clips)
             with self.lock:
                 if self.cancel.is_set():

@@ -6,7 +6,9 @@ import io
 import json
 import os
 import py_compile
+import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,7 +18,8 @@ import wave
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
@@ -26,6 +29,9 @@ import synco_plugins as plugins
 import synco_service as service
 import synco_tools
 from synco_plugin_dialog import PluginDialog
+
+utility = runpy.run_path(str(Path(__file__).parent / "resolve/Synco Sync.py"))
+editor = utility["editor"]
 
 
 def request(record, method, path, body=None, headers=None):
@@ -89,6 +95,9 @@ def test_service(root):
         assert progress == sorted(progress)
         return result
     with patch.object(service.synco_cache, "preferences", return_value={"cache_dir": root / "cache"}):
+        assert request(record, "POST", "/groups", dict(paths=paths, hints={"other": "Video 1"}))[0] == 400
+        hinted = wait_job(submit("/groups", hints=dict.fromkeys(paths, "Audio 1")))
+        assert set(hinted["result"]["groups"].values()) == {"Audio 1"}
         grouped = wait_job(submit("/groups"))
         assert grouped["state"] == "complete", grouped
         groups = grouped["result"]["groups"]
@@ -99,6 +108,12 @@ def test_service(root):
         assert ET.parse(result["timeline_path"]).findtext("sequence/name") == "Test sequence"
         assert all(c["status"] and c["start"] is not None for c in result["clips"]), result
         assert result["summary"] and len(result["clips"]) == 2
+        media = ET.parse(result["timeline_path"]).find("sequence/media")
+        assert all(len(media.findall(kind + "/track")) == len(names) for kind, names in result["track_names"].items())
+        devices = {p: Path(p).stem for p in paths}
+        compact = wait_job(submit("/sync", groups=devices, layout="devices"))
+        assert compact["state"] == "complete", compact
+        assert set(compact["result"]["track_names"]["audio"]) == set(devices.values())
         route = submit("/sync")
         assert request(record, "POST", route + "/cancel")[0] == 200
         assert wait_job(route)["state"] == "cancelled"
@@ -129,6 +144,12 @@ def fixture_package(file):
             archive.write(plugins.ROOT / "plugins" / source / name, name)
         archive.writestr("META-INF/signatures.xml",
                          '<signatures xmlns:d="http://www.w3.org/2000/09/xmldsig#"><d:SignatureValue>fixture</d:SignatureValue></signatures>')
+
+
+def png_size(file):
+    data = file.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR"
+    return struct.unpack_from(">II", data, 16)
 
 
 def test_install(root):
@@ -187,12 +208,39 @@ def test_install(root):
             assert plugins.status(key) == "Installed v" + plugins.__version__
             target = plugins.destination(key)
             assert target.is_relative_to(root)
+            if key == "utility":
+                support = target.parents[2] / "Synco"
+                module, logo = support / "synco_utility.py", support / "Synco.png"
+                assert list(target.parent.iterdir()) == [target]
+                assert set(support.iterdir()) == {module, logo}
+                assert module.read_bytes() == (plugins.ROOT / "resolve/synco_utility.py").read_bytes()
+                assert logo.read_bytes() == (plugins.ROOT / "plugins/resolve/com.synco.resolve/Synco.png").read_bytes()
+                with patch.dict(sys.modules):
+                    sys.modules.pop("synco_utility")
+                    installed = runpy.run_path(str(target))
+                    assert Path(installed["editor"].__file__) == module
+                logo.unlink()
+                assert plugins.status(key).startswith("Update available")
+                with patch.object(sys, "argv", ["synco-cli", "plugins", "install", "utility"]):
+                    assert synco_tools.main() == 0 and png_size(logo) == (256, 256)
             if key == "resolve":
                 assert (target / native.name).read_bytes() == native.read_bytes()
                 manifest = ET.parse(target / "manifest.xml").find("Plugin")
                 assert manifest.findtext("Id") == "com.synco.resolve"
                 assert all(manifest.findtext(k) for k in ("Name", "Description", "Version", "FilePath"))
                 assert json.loads((target / "package.json").read_text())["main"] == manifest.findtext("FilePath")
+                assert png_size(target / "Synco.png") == (256, 256)
+                ico = (target / "Synco.ico").read_bytes()
+                reserved, kind, count = struct.unpack_from("<HHH", ico)
+                assert (reserved, kind) == (0, 1)
+                sizes = set()
+                for index in range(count):
+                    width, height, _, _, _, _, length, offset = struct.unpack_from("<BBBBHHII", ico, 6 + 16 * index)
+                    assert width == height and length and ico[offset:offset + 8] == b"\x89PNG\r\n\x1a\n"
+                    sizes.add(width or 256)
+                    if not width:
+                        assert ico[offset:offset + length] == (target / "Synco.png").read_bytes()
+                assert sizes == {16, 24, 32, 48, 64, 128, 256}
                 native.rename(native.with_suffix(".bak"))
                 try:
                     plugins.apply(key, "install")
@@ -206,6 +254,12 @@ def test_install(root):
                 assert manifest.find(".//RequiredRuntime").get("Name") == "CSXS"
                 assert manifest.findtext(".//Menu") == "Synco" and manifest.findtext(".//Type") == "Panel"
                 assert manifest.find(".//ExtensionList/Extension").get("Id") == manifest.find(".//DispatchInfoList/Extension").get("Id")
+                icons = manifest.findall(".//UI/Icons/Icon")
+                assert {icon.get("Type") for icon in icons} == {"Normal", "RollOver", "DarkNormal", "DarkRollOver"}
+                for icon in icons:
+                    file = target / icon.text
+                    assert png_size(file) == (23, 23)
+                    assert png_size(file.with_name(file.stem + "@2X.png")) == (46, 46)
                 for tag in ("MainPath", "ScriptPath"):
                     assert (target / manifest.findtext(".//" + tag)).is_file()
             state = plugins.record()
@@ -215,8 +269,14 @@ def test_install(root):
             plugins.apply(key, "install")
             assert plugins.record()["cli"] == str(cli)
             assert plugins.record()["plugins"][key]["version"] == plugins.__version__
-            plugins.apply(key, "uninstall")
+            if key == "utility":
+                with patch.object(sys, "argv", ["synco-cli", "plugins", "uninstall", "utility"]):
+                    assert synco_tools.main() == 0
+            else:
+                plugins.apply(key, "uninstall")
             assert not target.exists() and key not in plugins.record()["plugins"]
+            if key == "utility":
+                assert not support.exists()
         app = QApplication.instance() or QApplication([])
         dialog = PluginDialog()
         dialog.show()
@@ -275,15 +335,332 @@ def test_uninstall_cleanup(root):
     assert not TestSettings().contains("cacheGB")
 
 
+def utility_project():
+    def item(path):
+        media = Mock(spec=["GetClipProperty"])
+        media.GetClipProperty.side_effect = {"File Path": path}.__getitem__
+        entry = Mock(spec=["GetMediaPoolItem"])
+        entry.GetMediaPoolItem.return_value = media
+        return entry
+
+    def timeline(name, uid, contents):
+        obj = Mock(spec=["GetName", "GetUniqueId", "GetTrackCount", "GetItemListInTrack",
+                         "DuplicateTimeline", "SetName", "SetTrackName"])
+        obj.GetName.return_value = name
+        obj.GetUniqueId.return_value = uid
+        obj.GetTrackCount.side_effect = lambda kind: len(contents[kind])
+        obj.GetItemListInTrack.side_effect = lambda kind, index: contents[kind][index-1]
+        return obj
+
+    contents = dict(video=[[item("C:/A.mov"), item(None)]],
+                    audio=[[item("C:\\a.mov")], [item("C:/b.wav")]])
+    original = timeline("Cut", "original", contents)
+    existing = [original, timeline("CUT - SYNCED", "existing", contents)]
+    imported = timeline("Cut - Synced 2", "new", dict(video=[[item("C:/A.mov")]], audio=[[item("C:/b.wav")]]))
+    copy = timeline("Cut - Original copy", "copy", contents)
+    original.DuplicateTimeline.return_value = copy
+    pool = Mock()
+    pool.GetSelectedClips.side_effect = RuntimeError("GetSelectedClips: No media item is selected.")
+    pool.GetCurrentFolder.return_value.GetClipList.return_value = [item("C:/bin.wav").GetMediaPoolItem()]
+    pool.ImportTimelineFromFile.return_value = imported
+    resolve = Mock()
+    project = resolve.GetProjectManager.return_value.GetCurrentProject.return_value
+    project.GetUniqueId.return_value = "project"
+    project.GetCurrentTimeline.return_value = original
+    project.GetMediaPool.return_value = pool
+    project.GetTimelineCount.side_effect = lambda: len(existing)
+    project.GetTimelineByIndex.side_effect = lambda index: existing[index-1]
+    return resolve, project, pool, original, imported
+
+
+def test_utility_timeline():
+    resolve, project, pool, original, new = utility_project()
+    try:
+        editor.read_source(project, "selected")
+    except editor.UtilityError as exc:
+        assert "Select media clips in the Media Pool" in str(exc)
+    else:
+        raise AssertionError("An empty selection was accepted")
+    pool.GetCurrentFolder.assert_not_called()
+    assert editor.read_source(project, "bin")["paths"] == ["C:/bin.wav"]
+    source = editor.read_source(project, "timeline")
+    assert source["paths"] == ["C:/A.mov", "C:/b.wav"]
+    assert source["hints"] == {"C:/A.mov": "Video 1", "C:/b.wav": "Audio 2"}
+    assert source["warnings"] == ["Skipped 1 items without source media."]
+    pool.GetSelectedClips.assert_called_once()
+    name = utility["sequence_name"]("", source)
+    assert name == "Cut - Synced"
+    assert utility["sequence_name"]("Custom", source) == utility["sequence_name"]("Custom - Synced", source)
+    result = dict(timeline_path="sync.xml", clips=[dict(path=p, start=0) for p in source["paths"]],
+                  track_names=dict(video=["Camera"], audio=["Recorder"]))
+    partial = Mock()
+    partial.GetTrackCount.return_value = 0
+    pool.ImportTimelineFromFile.side_effect = [partial, new]
+    assert editor.import_timeline(resolve, source, result, name, True) == "Created timeline 'Cut - Synced 2' with 2 clips on 2 tracks"
+    assert pool.ImportTimelineFromFile.call_args_list == [
+        call("sync.xml", dict(timelineName="Cut - Synced 2", importSourceClips=flag)) for flag in (False, True)]
+    pool.DeleteTimelines.assert_called_once_with([partial])
+    original.DuplicateTimeline.assert_called_once_with("Cut - Original copy")
+    assert new.SetTrackName.call_args_list == [call("video", 1, "Camera"), call("audio", 1, "Recorder")]
+    project.SetCurrentTimeline.assert_called_once_with(new)
+    resolve.OpenPage.assert_called_once_with("edit")
+    editor.restore(resolve, source)
+    project.SetCurrentTimeline.assert_called_with(original)
+    pool.ImportTimelineFromFile.side_effect = [original]
+    try:
+        editor.import_timeline(resolve, source, result, name, False)
+    except editor.UtilityError as exc:
+        assert "new timeline" in str(exc)
+    else:
+        raise AssertionError("Original timeline was accepted as a new import")
+    pool.DeleteTimelines.assert_called_once()
+    project.GetUniqueId.return_value = "other project"
+    try:
+        editor.import_timeline(resolve, source, result, name, True)
+    except editor.UtilityError as exc:
+        assert "project changed" in str(exc)
+    else:
+        raise AssertionError("Changed project was accepted")
+    original.SetName.assert_not_called()
+    original.SetTrackName.assert_not_called()
+    original.DuplicateTimeline.assert_called_once()
+
+
+def test_utility_window(outcome):
+    resolve, project, pool, original, new = utility_project()
+    items, events = {}, SimpleNamespace()
+    timer = SimpleNamespace(active=False)
+    timer.Start = lambda: setattr(timer, "active", True)
+    timer.Stop = lambda: setattr(timer, "active", False)
+    def widget(props):
+        widget = SimpleNamespace(**dict({"Text": "", "CurrentIndex": 0, "Checked": False}, **props))
+        widget.AddItems = lambda values: setattr(widget, "values", values)
+        if "ID" in props:
+            items[props["ID"]] = widget
+            setattr(events, props["ID"], SimpleNamespace())
+        return widget
+    def make_timer(props):
+        assert props["Interval"] == 250 and props["SingleShot"] is False
+        return timer
+    ui = SimpleNamespace(**{key: widget for key in ("Label", "CheckBox", "Button", "LineEdit", "ComboBox")},
+                         Timer=make_timer, VGroup=list, HGroup=list)
+    dispatcher = Mock()
+    dispatcher.AddWindow.return_value = SimpleNamespace(GetItems=lambda: items, On=events,
+                                                        Show=lambda: None, Hide=lambda: None)
+    events.SyncoSync = SimpleNamespace()
+    bridge = SimpleNamespace(UIDispatcher=lambda manager: dispatcher if manager is ui else None)
+    group = "a" * 32
+    sync = "b" * 32
+    paths = ["C:/A.mov", "C:/b.wav"]
+    groups = dict(zip(paths, ("Camera", "Recorder")))
+    hints = dict(zip(paths, ("Video 1", "Audio 2")))
+    result = dict(timeline_path="result.xml", clips=[dict(path=p, start=0) for p in paths],
+                  track_names=dict(video=["Camera"], audio=["Recorder"]))
+    polls = []
+    main_thread = threading.get_ident()
+    def request(method, route, body=None):
+        assert threading.get_ident() != main_thread
+        if route == "/groups":
+            assert method == "POST" and body == dict(paths=paths, hints=hints)
+            return {"id": group}
+        if route == "/jobs/" + group:
+            return dict(state="complete", done=100, result=dict(groups=groups, hints=hints, warnings=[]))
+        if route == "/sync":
+            assert method == "POST" and body == dict(paths=paths, hints=hints, groups=groups, format="xml",
+                                                      layout="devices", sequence="Cut - Synced")
+            return {"id": sync}
+        if route.endswith("/cancel"):
+            assert method == "POST" and outcome == "cancelled"
+            polls.append("cancel")
+            return {}
+        assert method == "GET" and route == "/jobs/" + sync
+        if not polls or outcome == "cancelled" and "cancel" not in polls:
+            polls.append("running")
+            return dict(state="running", done=37, message="Matching audio", eta=3)
+        polls.append(outcome)
+        return dict(state=outcome, done=100 if outcome == "complete" else 37, result=result, message=outcome.title())
+    client = Mock()
+    client.request.side_effect = request
+    def loop():
+        assert items["Source"].values == ["Current timeline", "Selected clips", "Current bin"]
+        assert items["Sequence"].PlaceholderText == "Cut - Synced"
+        events.Sync.Clicked({})
+        assert timer.active and items["Cancel"].Enabled
+        def tick():
+            dispatcher.On.Timeout({"who": "SyncoPoll"})
+            if items["Progress"].Text == "37%" and items["Cancel"].Enabled and outcome == "cancelled":
+                events.Cancel.Clicked({})
+            return not timer.active
+        until(tick)
+        assert "running" in polls and polls[-1] == outcome
+        assert items["Sync"].Enabled and not items["Cancel"].Enabled
+        if outcome == "complete":
+            assert items["Status"].Text == "<span>Created timeline &#x27;Cut - Synced 2&#x27; with 2 clips on 2 tracks</span>"
+            assert items["Progress"].Text == "100%" and not items["Back"].Hidden
+            events.Back.Clicked({})
+            project.SetCurrentTimeline.assert_called_with(original)
+        else:
+            assert items["Status"].Text == f"<span>{outcome.title()}</span>"
+            assert polls.count("cancel") == (outcome == "cancelled")
+            pool.ImportTimelineFromFile.assert_not_called()
+        original.SetName.assert_not_called()
+        original.SetTrackName.assert_not_called()
+        original.DuplicateTimeline.assert_not_called()
+        dispatcher.On.Timeout({})  # Already queued timeout after Stop.
+        events.SyncoSync.Close({})
+    dispatcher.RunLoop.side_effect = loop
+    with patch.object(editor, "Service", return_value=client):
+        utility["run"](resolve, fusion=SimpleNamespace(UIManager=ui), bmd=bridge)
+    dispatcher.ExitLoop.assert_called_once()
+
+
+def test_track_hints():
+    infos = [dict(path=f"{i}.mp4", group=label, model=model) for i, (label, model) in enumerate((
+        ("Sony A7", "A7"), ("Camera 1", None), ("Canon R5", "R5"), ("Camera 2", None)))]
+    hints = {Path(info["path"]): "Video 1" for info in infos}
+    hints[Path("2.mp4")] = hints[Path("3.mp4")] = "Video 2"
+    service.apply_track_hints(infos, hints)
+    assert [i["group"] for i in infos] == ["Sony A7", "Sony A7", "Canon R5", "Canon R5"]
+    service.apply_track_hints(infos, dict.fromkeys(hints, "Video 1"))
+    assert [i["group"] for i in infos] == ["Sony A7", "Video 1", "Canon R5", "Video 1"]
+
+
+def test_device_xml(root):
+    info = dict(has_audio=True, channels=2, duration=2, sample_rate=48000, fps=25)
+    results = [dict(path=str(root / name), info=dict(info, has_video=video), group=device, start=start)
+               for name, video, device, start in (("video.mp4", True, "Phone", 0),
+                                                   ("20261118_204229.mp4", True, "Phone", 3),
+                                                   ("sound.mp3", False, "Recorder", 0))]
+    path, tracks = service.export_device_xml(results, root, "Cut - Synced", 25, {}, None)
+    assert [(t["kind"], t["name"]) for t in tracks] == [("video", "Phone"), ("audio", "Recorder")]
+    media = ET.parse(path).find("sequence/media")
+    assert [clip.findtext("name") for clip in media.findall("video/track/clipitem")] == [
+        "video.mp4", "20261118_204229.mp4"]
+    assert media.findtext("audio/track/clipitem/name") == "sound.mp3"
+    assert sum(len(media.findall(kind + "/track")) for kind in ("audio", "video")) == 2
+
+
+def test_editors(node, base):
+    script = r"""
+    const assert = require("assert").strict;
+    const fs = require("fs"), vm = require("vm");
+    const editor = require("./plugins/resolve/com.synco.resolve/timeline");
+    const media = path => ({GetClipProperty: key => { assert.equal(key, "File Path"); return path; }});
+    const item = path => ({GetMediaPoolItem: () => media(path)});
+    const writes = [], calls = [], renames = [], removed = [];
+    const tracks = {video: [[item("C:/a.mov"), item("C:/b.mov")], []], audio: [[item("C:/A.mov")], [item("C:/s.wav")]]};
+    function timeline(name, id, contents) {
+        return {GetName: () => name, GetUniqueId: () => id,
+            GetTrackCount: kind => contents[kind].length,
+            GetItemListInTrack: (kind, n) => contents[kind][n-1]};
+    }
+    const original = timeline("Edit", "original", tracks);
+    for (const method of ["SetTrackName", "SetName", "DeleteClips", "DeleteTrack", "AddTrack"]) {
+        original[method] = () => { writes.push(method); throw Error("Unexpected edit on original"); };
+    }
+    original.DuplicateTimeline = name => { writes.push(name); return timeline(name, "copy", tracks); };
+    const existing = [original, timeline("Edit - Synced", "first", tracks)];
+    let fallback = "", current = original;
+    const pool = {GetSelectedClips() {throw Error("GetSelectedClips: Error response (errorStr:No media item is selected.) (errorCode:2)");},
+        GetCurrentFolder: () => ({GetClipList: () => [media("C:/x.wav")]}),
+        ImportTimelineFromFile(file, options) {
+            const {timelineName, importSourceClips} = options;
+            assert.equal(file, "export.xml");
+            calls.push([timelineName, importSourceClips]);
+            if (fallback === "throw" && !importSourceClips) throw Error("Cannot relink");
+            const t = timeline(timelineName, "new" + calls.length, fallback === "empty" && !importSourceClips ?
+                {audio: [], video: []} : tracks);
+            t.SetTrackName = (...args) => { renames.push(args); return true; };
+            existing.push(t);
+            return t;
+        },
+        DeleteTimelines: ([t]) => { assert.notEqual(t,original); removed.push(t); existing.splice(existing.indexOf(t),1); return true; }
+    };
+    const p = {GetUniqueId: () => "doc", GetName: () => "Project", GetMediaPool: () => pool,
+        GetCurrentTimeline: () => current, GetTimelineCount: () => existing.length,
+        GetTimelineByIndex: i => existing[i-1], SetCurrentTimeline: t => {current = t; return true;}};
+    async function resolveTest() {
+        await assert.rejects(editor.source(p,"selected"), /Select media clips in the Media Pool/);
+        assert.deepEqual((await editor.source(p,"bin")).paths, ["C:/x.wav"]);
+        const c = await editor.source(p,"timeline");
+        assert.deepEqual(c.paths, ["C:/a.mov","C:/b.mov","C:/s.wav"]);
+        assert.deepEqual(c.hints, {"C:/a.mov":"Video 1","C:/b.mov":"Video 1","C:/s.wav":"Audio 2"});
+        const r = {timeline_path:"export.xml", clips:c.paths.map(path => ({path,start:0})),
+            track_names:{video:["Camera"],audio:["Recorder"]}};
+        const resolve = {OpenPage: page => { assert.equal(page, "edit"); return true; }};
+        assert.match(await editor.importTimeline(p,resolve,c,r,false), /'Edit - Synced 2' with 3 clips on 4 tracks/);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(calls, [["Edit - Synced 2",false]]);
+        assert.deepEqual(renames, [["video",1,"Camera"],["audio",1,"Recorder"]]);
+        await editor.restore(p,c);
+        assert.equal(current,original);
+        fallback = "empty";
+        await editor.importTimeline(p,resolve,c,r,true);
+        assert.deepEqual(writes, ["Edit - Original copy"]);
+        assert.deepEqual(calls.slice(-2), [["Edit - Synced 3",false],["Edit - Synced 3",true]]);
+        assert.equal(removed.length,1);
+        fallback = "throw";
+        await editor.importTimeline(p,resolve,c,r,false);
+        assert.deepEqual(calls.slice(-2), [["Edit - Synced 4",false],["Edit - Synced 4",true]]);
+        current = null;
+        await assert.rejects(editor.source(p,"timeline"), /Open a timeline/);
+        await assert.rejects(editor.importTimeline(p,resolve,{...c,project:"other"},r,true), /project changed/);
+        assert.deepEqual(writes, ["Edit - Original copy"]);
+    }
+    function premiereTest() {
+        function collection(items, count) { items[count] = items.length; return items; }
+        const clip = (path,offline=false) => ({nodeId:path,type:1,isSequence:()=>false,
+            isOffline:()=>offline,getMediaPath:()=>path});
+        const a = clip("C:/a.mov"), b = clip("C:/sound.wav"), missing = clip("bad",true);
+        const list = items => collection([{clips:collection(items.map(projectItem=>({projectItem})), "numItems")}], "numTracks");
+        const seq = Object.freeze({name:"Cut",sequenceID:"a",videoTracks:list([a]),audioTracks:list([a,b,missing])});
+        const bin = {name:"Synco",type:2,children:collection([],"numItems")};
+        const root = {children:collection([],"numItems"),createBin(name) {assert.equal(name,"Synco");return bin;}};
+        const project = {documentID:"p",rootItem:root,activeSequence:seq,
+            getInsertionBin:()=>({children:collection([b],"numItems")}),
+            sequences:collection([seq,{name:"Cut - Synced",sequenceID:"b"}],"numSequences"),
+            importFiles(files, suppress, target, stills) {
+                assert.equal(files[0],"C:/test.xml"); assert(suppress && !stills); assert.equal(target,bin);
+                const imported = {...seq,sequenceID:"new",projectItem:{nodeId:"new",moveBin(dest){assert.equal(dest,bin);return 0;}}};
+                this.sequences.push(imported); this.sequences.numSequences++; return true;
+            },
+            openSequence(id){assert.equal(id,"new");this.activeSequence=this.sequences[2];}
+        };
+        const app = {project,getProjectViewIDs:()=>["view"],getProjectFromViewID:()=>project,
+            getProjectViewSelection:()=>[a]};
+        const ctx = {app,ProjectItemType:{BIN:2}};
+        vm.runInNewContext(fs.readFileSync("plugins/premiere/com.synco.premiere/synco.jsx","utf8"),ctx);
+        const jsx = ctx.SyncoPanel;
+        assert.equal(jsx.selection("timeline"),"ok\np\nCut\n1\nC%3A%2Fa.mov\tVideo%201\nC%3A%2Fsound.wav\tAudio%201");
+        assert.match(jsx.selection("selected"), /a.mov/);
+        assert.match(jsx.selection("bin"), /sound.wav/);
+        app.getProjectViewSelection=()=>[missing];
+        assert.match(jsx.selection("selected"), /Relink offline/);
+        assert.match(jsx.openTimeline("p","C%3A%2Ftest.xml","Cut"), /'Cut - Synced 2' with 3 clips on 2 tracks/);
+        assert.equal(seq.name,"Cut");
+        project.activeSequence = null;
+        assert.match(jsx.selection("timeline"), /Open a sequence/);
+        app.project = null;
+        assert.match(jsx.selection("selected"), /Open a Premiere project/);
+    }
+    resolveTest().then(premiereTest).catch(e => {console.error(e);process.exitCode=1;});
+    """
+    subprocess.run([node, "-e", script], cwd=base, check=True, timeout=10)
+
+
 def test_sources(root):
     base = Path(__file__).parent
     for src in [*base.glob("synco_*.py"), base / "resolve/Synco Sync.py", base / "packaging/sign_premiere.py"]:
         py_compile.compile(str(src), cfile=str(root / (src.name + "c")), doraise=True)
     node = shutil.which("node")
     if node:
+        test_editors(node, base)
         for src in (base / "plugins").rglob("*"):
             if src.suffix in (".js", ".jsx"):
                 subprocess.run([node, "--check"], input=src.read_bytes(), check=True)
+    else:
+        script = (base / "plugins/premiere/com.synco.premiere/synco.jsx").read_text()
+        assert script.count("{") == script.count("}")
 
 
 def test_bundle(root, bundle):
@@ -295,10 +672,14 @@ def test_bundle(root, bundle):
         for name in plugins.SHARED:
             assert archive.read(name) == (plugins.ROOT / "plugins/shared" / name).read_bytes()
     env = dict(os.environ, LOCALAPPDATA=str(root / "bundle-user"), SYNCO_CACHE_DIR=str(root / "bundle-cache"),
+               APPDATA=str(root / "bundle-roaming"),
                PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     folder = Path(env["LOCALAPPDATA"]) / "Synco"
-    folder.mkdir(parents=True)
-    (folder / "plugins.json").write_text(json.dumps({"cli": str(cli)}), encoding="utf-8")
+    for action in ("install", "uninstall"):
+        subprocess.run([cli, "plugins", action, "utility"], env=env, check=True, timeout=20)
+        files = sorted(p.name for p in Path(env["APPDATA"]).rglob("*") if p.is_file())
+        assert files == (["Synco Sync.py", "Synco.png", "synco_utility.py"] if action == "install" else [])
+    assert json.loads((folder / "plugins.json").read_text(encoding="utf-8"))["cli"] == str(cli)
     node = shutil.which("node")
     assert node, "The bundled panel smoke test requires Node"
     script = """
@@ -323,8 +704,10 @@ def test_bundle(root, bundle):
         throw new Error('Frozen job timed out');
     }
     (async () => {
-        const groups = await complete(await service.start('groups', {paths}));
-        const id = await service.start('sync', {paths, groups: groups.groups, format: 'xml'});
+        const hints = Object.fromEntries(paths.map((p, i) => [p, "Audio " + (i + 1)]));
+        const groups = await complete(await service.start('groups', {paths, hints}));
+        assert.deepStrictEqual(groups.hints, hints);
+        const id = await service.start('sync', {paths, groups: groups.groups, hints, layout: 'devices', format: 'xml'});
         const result = await complete(id);
         assert.strictEqual(await service.timeline(id), result.timeline_path);
         assert(require('fs').existsSync(result.timeline_path));
@@ -345,6 +728,11 @@ if __name__ == "__main__":
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        test_track_hints()
+        test_utility_timeline()
+        for outcome in ("complete", "cancelled", "error"):
+            test_utility_window(outcome)
+        test_device_xml(root)
         test_sources(root)
         test_service(root)
         test_install(root)

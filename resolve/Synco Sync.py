@@ -1,83 +1,225 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import json
+"""Workspace > Scripts > Synco Sync. Resolve's Python only needs the standard library."""
+import builtins
+import html
 import os
-import subprocess
 import sys
-import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# Set this to the extracted folder containing synco-cli.exe.
-SYNCO_INSTALL = Path(r"C:\Program Files\Synco")
+here = (Path(__file__).resolve().parent if "__file__" in globals() else
+        Path(os.environ["APPDATA"]) / "Blackmagic Design/DaVinci Resolve/Support/Fusion/Scripts/Utility")
+# Keep the support files outside Scripts so Resolve lists only this menu entry.
+support = here.parent.parent / "Synco"
+if (here / "synco_utility.py").is_file():  # Source checkout or manual installation
+    support = here
+sys.path.insert(0, str(support))
+try:
+    import synco_utility as editor
+finally:
+    sys.path.pop(0)
+
+# Optional overrides for a manual install or a Resolve edition without UIManager.
+SYNCO_INSTALL = None
+CONSOLE_SOURCE = "timeline"  # "timeline", "selected", or "bin"
+CONSOLE_SEQUENCE = ""        # Default: current timeline/project name + " - Synced"
+CONSOLE_DUPLICATE = False
+
+MODES = ("timeline", "selected", "bin")
 
 
-def clip_paths(pool):
-    selected = getattr(pool, "GetSelectedClips", None)
-    clips = selected() if callable(selected) else None
-    if not clips:
-        folder = pool.GetCurrentFolder()
-        clips = folder.GetClipList() if folder else []
-    paths = []
-    for clip in clips or []:
-        path = clip.GetClipProperty("File Path")
-        if path and Path(path).is_file():
-            paths.append(Path(path))
-    return list(dict.fromkeys(paths))
+def sequence_name(text, source):
+    name = text.strip() or source["name"]
+    return name if text.strip() and name.casefold().endswith(" - synced") else name + " - Synced"
 
 
-def group_paths(paths):
-    groups = {}
-    for path in paths:
-        groups.setdefault(path.parent, []).append(path)
-    return groups
+def finish(resolve, source, job, snapshot, duplicate):
+    if job.cancelled.is_set() or snapshot["state"] == "cancelled":
+        return "Cancelled"
+    if snapshot["state"] == "error":
+        return snapshot["message"]
+    result = snapshot["result"]
+    try:
+        return editor.import_timeline(resolve, source, result, job.sequence, duplicate)
+    except Exception as exc:
+        raise editor.UtilityError(f"{exc} · Timeline: {result['timeline_path']}") from exc
 
 
-def run(resolve, install=None):
-    manager = resolve.GetProjectManager() if resolve else None
-    project = manager.GetCurrentProject() if manager else None
-    if not project:
-        print("Synco: Open a Resolve project first.")
-        return
-    pool = project.GetMediaPool()
-    groups = group_paths(clip_paths(pool))
-    if not groups:
-        print("Synco: No clips with accessible file paths in the selection or current folder.")
-        return
-    paths = []
-    for folder, clips in groups.items():
-        print(f"Synco: {folder} ({len(clips)} clips)", flush=True)
-        paths.extend(str(p) for p in clips)
-    cli = Path(install or SYNCO_INSTALL) / "synco-cli.exe"
-    if install is None:
-        record = Path(os.environ["LOCALAPPDATA"]) / "Synco/plugins.json"
-        if record.is_file():
-            cli = Path(json.loads(record.read_text(encoding="utf-8"))["cli"])
-    if not cli.is_file():
-        print(f"Synco: Set SYNCO_INSTALL at the top of the script. Could not find {cli}.")
-        return
-    with tempfile.TemporaryDirectory(prefix="Synco-") as tmp:
-        manifest, timeline = Path(tmp) / "clips.json", Path(tmp) / "Synco.fcpxml"
-        manifest.write_text(json.dumps(paths), encoding="utf-8")
-        args = [str(cli), "--input-list", str(manifest), "-o", str(timeline), "--sequence", "Synco Sync"]
-        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              encoding="utf-8", errors="replace",
-                              env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
-            for line in proc.stdout:
-                print(line.rstrip(), flush=True)
-            code = proc.wait()
-        # The CLI returns 2 when some inputs failed to read but others synced.
-        if code not in (0, 2) or not timeline.is_file():
-            print(f"Synco: No timeline to import (sync exited with code {code}).")
-            return
-        imported = pool.ImportTimelineFromFile(str(timeline), {"importSourceClips": False})
-        if not imported:
-            print("Synco: Resolve could not import the timeline.")
-            return
-        if project.SetCurrentTimeline(imported) and resolve.OpenPage("edit"):
-            print("Synco: Opened the synced timeline on the Edit page.")
+def progress(snapshot, warnings):
+    message = snapshot["message"]
+    if snapshot.get("eta"):
+        message += f" · {snapshot['eta']} s remaining"
+    return " · ".join([message, *warnings])
+
+
+def console(resolve, service, mode, sequence, duplicate):
+    source = editor.read_source(editor.current_project(resolve), mode)
+    job = editor.SyncJob(service, source, sequence_name(sequence, source))
+    try:
+        while True:
+            snapshot = job.step()
+            if snapshot["state"] not in ("queued", "running"):
+                message = finish(resolve, source, job, snapshot, duplicate)
+                print("Synco:", message, flush=True)
+                return message
+            print(f"Synco: {snapshot['done']}% · {progress(snapshot, job.warnings)}", flush=True)
+            time.sleep(.25)
+    except KeyboardInterrupt:
+        job.cancelled.set()
+        job.cancel_active()
+        print("Synco: Cancelled", flush=True)
+
+
+class Window:
+    def __init__(self, resolve, service, ui, dispatcher):
+        self.resolve, self.service, self.dispatcher = resolve, service, dispatcher
+        self.job = self.pending = self.return_to = None
+        self.timer = ui.Timer({"ID": "SyncoPoll", "Interval": 250, "SingleShot": False})
+        if self.timer is None:
+            raise editor.UtilityError("The Resolve UI timer is unavailable.")
+        logo = support / "Synco.png"
+        if not logo.is_file():
+            logo = here.parent / "plugins/resolve/com.synco.resolve/Synco.png"
+        header = '<b>Synco</b>'
+        if logo.is_file():
+            header = f'<img src="{html.escape(logo.as_posix())}" width="32" height="32"> &nbsp;' + header
+        self.win = dispatcher.AddWindow({"ID": "SyncoSync", "WindowTitle": "Synco Sync",
+                                         "Geometry": [200, 180, 420, 320]}, ui.VGroup([
+            ui.Label({"Text": header}),
+            ui.HGroup([ui.Label({"Text": "Source"}), ui.ComboBox({"ID": "Source"})]),
+            ui.HGroup([ui.Label({"Text": "Sequence name"}), ui.LineEdit({"ID": "Sequence"})]),
+            ui.HGroup([ui.Label({"Text": "Track layout"}), ui.ComboBox({"ID": "Layout"})]),
+            ui.CheckBox({"ID": "Duplicate", "Text": "Duplicate original first"}),
+            ui.HGroup([ui.Button({"ID": "Sync", "Text": "Sync"}), ui.Button({"ID": "Cancel", "Text": "Cancel"})]),
+            ui.Label({"ID": "Progress", "Text": "0%"}),
+            ui.Label({"ID": "Status", "Text": "Ready", "WordWrap": True}),
+            ui.Button({"ID": "Back", "Text": "Back to original timeline", "Hidden": True})
+        ]))
+        self.items = self.win.GetItems()
+        self.items["Source"].AddItems(["Current timeline", "Selected clips", "Current bin"])
+        self.items["Layout"].AddItems(["One track per device", "All audio channels and lanes"])
+        self.win.On.Sync.Clicked = self.sync
+        self.win.On.Cancel.Clicked = self.cancel
+        self.win.On.Back.Clicked = self.back
+        self.win.On.SyncoSync.Close = lambda event: dispatcher.ExitLoop()
+        self.win.On.Source.CurrentIndexChanged = self.refresh_source
+        dispatcher.On.Timeout = self.poll
+        self.controls(False)
+        self.worker = ThreadPoolExecutor(max_workers=1)
+
+    def refresh_source(self, event=None):
+        try:
+            project = editor.current_project(self.resolve)
+            original = project.GetCurrentTimeline()
+            base = original.GetName() if original else project.GetName()
+            self.items["Sequence"].PlaceholderText = base + " - Synced"
+            self.items["Duplicate"].Enabled = bool(original)
+        except Exception:
+            self.items["Sequence"].PlaceholderText = "Timeline name - Synced"
+            self.items["Duplicate"].Enabled = False
+
+    def controls(self, busy):
+        for key in ("Source", "Sequence", "Layout", "Sync", "Back"):
+            self.items[key].Enabled = not busy
+        self.items["Cancel"].Enabled = busy
+        if busy:
+            self.items["Duplicate"].Enabled = False
         else:
-            print("Synco: Timeline imported. Open it from the Media Pool.")
-        return imported
+            self.refresh_source()
+
+    def status(self, text):
+        # Labels accept HTML. Treat project names and service messages as plain text.
+        self.items["Status"].Text = "<span>" + html.escape(text) + "</span>"
+
+    def sync(self, event):
+        if self.job:
+            return
+        self.items["Progress"].Text = "0%"
+        try:
+            source = editor.read_source(editor.current_project(self.resolve), MODES[self.items["Source"].CurrentIndex])
+            name = sequence_name(self.items["Sequence"].Text, source)
+            layout = ("devices", "all")[self.items["Layout"].CurrentIndex]
+            self.duplicate = self.items["Duplicate"].Checked and bool(source["original"])
+            self.source = source
+            self.job = editor.SyncJob(self.service, source, name, layout)
+            self.controls(True)
+            self.status("Connecting to Synco…")
+            self.pending = self.worker.submit(self.job.step)
+            self.timer.Start()
+        except Exception as exc:
+            self.done()
+            self.status(str(exc))
+
+    def poll(self, event):
+        if not self.job or not self.pending.done():
+            return
+        try:
+            snapshot = self.pending.result()
+            self.items["Progress"].Text = f"{snapshot['done']}%"
+            if snapshot["state"] in ("queued", "running"):
+                self.status(progress(snapshot, self.job.warnings))
+                self.pending = self.worker.submit(self.job.step)
+                return
+            message = finish(self.resolve, self.source, self.job, snapshot, self.duplicate)
+            if snapshot["state"] == "complete" and not self.job.cancelled.is_set():
+                self.return_to = self.source
+                self.items["Back"].Hidden = not bool(self.return_to["original"])
+            self.status(message)
+        except Exception as exc:
+            self.status(str(exc))
+        self.done()
+
+    def done(self):
+        self.timer.Stop()
+        self.pending = self.job = None
+        self.controls(False)
+
+    def cancel(self, event):
+        if self.job:
+            self.job.cancelled.set()
+            self.items["Cancel"].Enabled = False
+            self.status("Cancelling…")
+
+    def back(self, event):
+        try:
+            editor.restore(self.resolve, self.return_to)
+            self.items["Back"].Hidden = True
+            self.status("Opened original timeline.")
+        except Exception as exc:
+            self.status(str(exc))
+
+    def dispatch(self):
+        try:
+            self.dispatcher.RunLoop()
+        finally:
+            self.timer.Stop()
+            if self.job:
+                self.job.cancelled.set()
+                # Ordered after any in-flight submit so even a late job ID is cancelled.
+                self.worker.submit(self.job.cancel_active)
+            self.worker.shutdown(wait=False)
+            self.win.Hide()
+
+
+def run(resolve, install=None, fusion=None, bmd=None, mode=CONSOLE_SOURCE, sequence=CONSOLE_SEQUENCE,
+        duplicate=CONSOLE_DUPLICATE):
+    try:
+        service = editor.Service(install or SYNCO_INSTALL)
+        if bmd is not None:
+            try:
+                ui = (fusion or resolve.Fusion()).UIManager
+                if ui is None:
+                    raise editor.UtilityError("Resolve did not provide UIManager.")
+                window = Window(resolve, service, ui, bmd.UIDispatcher(ui))
+                window.win.Show()
+            except Exception as exc:
+                print(f"Synco: UI unavailable ({exc}). Using {mode} source in the console.")
+            else:
+                return window.dispatch()
+        return console(resolve, service, mode, sequence, duplicate)
+    except Exception as exc:
+        print(f"Synco: {exc}", flush=True)
 
 
 def connect():
@@ -90,6 +232,10 @@ def connect():
 
 if __name__ == "__main__":
     try:
-        run(globals().get("resolve") or connect())
+        def host_object(name):
+            return globals().get(name) or getattr(builtins, name, None)
+
+        run(host_object("resolve") or connect(), fusion=host_object("fu") or host_object("fusion"),
+            bmd=host_object("bmd"))
     except (ImportError, OSError, RuntimeError, SystemError) as exc:
         print(f"Synco: {exc}")

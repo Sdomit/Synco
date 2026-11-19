@@ -1,13 +1,15 @@
 "use strict";
 const ui = id => document.getElementById(id);
 const host = window.synco;
-let context, groups, active, busy = false, stopping = false;
+let context, groups, active, returnTo, busy = false, stopping = false;
 
 function controls() {
+    ui("back").disabled = busy;
     ui("load").disabled = busy;
     ui("sync").disabled = busy || !groups || !Object.keys(groups).length;
     ui("cancel").disabled = !active || stopping;
     for (const el of document.querySelectorAll("input,select")) el.disabled = busy;
+    ui("duplicate").disabled = busy || !context || !context.original;
 }
 
 function renderGroups() {
@@ -38,14 +40,19 @@ async function run(kind) {
         if (kind === "groups") {
             groups = null;
             ui("clips").replaceChildren();
-            ui("status").textContent = "Reading editor selection…";
-            context = await host.selection();
+            ui("status").textContent = "Reading source…";
+            context = null;
+            ui("destination").textContent = "Read a source to see the result name.";
+            context = await host.selection(document.querySelector("input[name=source]:checked").value);
+            ui("destination").textContent = context.name + " - Synced";
             if (!context.paths.length) throw new Error("Select media clips or a bin containing media.");
-            body = {paths: context.paths};
+            body = {paths: context.paths, hints: context.hints};
         } else {
             if (!ui("fps").checkValidity()) throw new Error("Enter a frame rate above 0 and at most 240.");
-            body = {paths: Object.keys(groups), groups, format: ui("format").value,
-                    sequence: ui("sequence").value.trim(), fps: Number(ui("fps").value) || null};
+            body = {paths: Object.keys(groups), groups,
+                    hints: context.hints,
+                    layout: host.restore ? ui("layout").value : "all", format: ui("format").value,
+                    sequence: context.name + " - Synced", fps: Number(ui("fps").value) || null};
         }
         ui("status").textContent = "Connecting to Synco…";
         active = await host.start(kind, body);
@@ -58,14 +65,18 @@ async function run(kind) {
             if (job.state === "complete") {
                 if (kind === "groups") {
                     groups = job.result.groups;
+                    context.hints = job.result.hints || {};
                     renderGroups();
                     ui("status").textContent = [Object.keys(groups).length + " clips loaded",
-                        ...job.result.warnings].join(" · ");
+                        ...(context.warnings || []), ...job.result.warnings].join(" · ");
                 } else {
                     ui("status").textContent = "Importing timeline…";
-                    try { await host.openTimeline(context.project, active); }
+                    try {
+                        ui("status").textContent = await host.openTimeline(context, active, ui("duplicate").checked);
+                        returnTo = context;
+                        ui("back").hidden = !host.restore || !context.original;
+                    }
                     catch (error) { throw new Error(error.message + " · Timeline: " + job.result.timeline_path); }
-                    ui("status").textContent = job.result.summary + " Timeline opened.";
                 }
                 break;
             }
@@ -81,6 +92,33 @@ async function run(kind) {
     }
 }
 if (host) {
+    const sequence = host.name === "Premiere Pro";
+    ui("timelineLabel").textContent = sequence ? "Active sequence" : "Current timeline";
+    ui("title").textContent = sequence ? "Sync active sequence" : "Sync current timeline";
+    ui("layoutOption").hidden = ui("layoutHint").hidden = !host.restore;
+    ui("layout").onchange = () => { ui("layoutHint").hidden = ui("layout").value !== "devices"; };
+    ui("duplicateOption").hidden = !host.restore;
+    ui("duplicate").disabled = true;
+    ui("sources").onchange = event => {
+        context = groups = null;
+        ui("title").textContent = {timeline: sequence ? "Sync active sequence" : "Sync current timeline",
+            selected: "Sync selected clips", bin: "Sync current bin"}[event.target.value];
+        ui("clips").textContent = "No media loaded";
+        ui("destination").textContent = "Read a source to see the result name.";
+        ui("status").textContent = "Ready";
+        ui("progress").value = 0;
+        controls();
+    };
+    ui("back").onclick = async () => {
+        busy = true;
+        controls();
+        try {
+            await host.restore(returnTo);
+            ui("status").textContent = "Opened original timeline.";
+            ui("back").hidden = true;
+        } catch (error) { ui("status").textContent = error.message; }
+        finally { busy = false; controls(); }
+    };
     ui("editor").textContent = host.name;
     ui("load").onclick = () => run("groups");
     ui("sync").onclick = () => run("sync");
@@ -90,4 +128,7 @@ if (host) {
         try { await host.job(active, true); }
         catch (error) { stopping = false; controls(); ui("status").textContent = error.message; }
     };
+} else {
+    ui("load").disabled = true;
+    ui("status").textContent = "Reopen Synco from the editor to connect the panel.";
 }

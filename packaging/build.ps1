@@ -5,6 +5,8 @@ Push-Location -LiteralPath $root
 try {
     $version = & $Python -c 'import sys, synco_core; assert sys.version_info[:2] == (3,11) and sys.maxsize > 2**32; print(synco_core.__version__)'
     if ($LASTEXITCODE) { throw 'Build requires 64-bit Python 3.11 and the Synco requirements.' }
+    & $Python packaging/make_icon.py --panels
+    if ($LASTEXITCODE) { throw 'Panel icon generation failed.' }
     & $Python packaging/sign_premiere.py --version $version
     if ($LASTEXITCODE) { throw 'Premiere panel signing failed.' }
     & $Python -m PyInstaller --clean --noconfirm --distpath dist --workpath build packaging/synco.spec

@@ -11,6 +11,9 @@
       <CEFCommandLine><Parameter>--enable-nodejs</Parameter></CEFCommandLine></Resources>
     <Lifecycle><AutoVisible>true</AutoVisible></Lifecycle>
     <UI><Type>Panel</Type><Menu>Synco</Menu><Geometry><Size><Height>600</Height><Width>420</Width></Size>
-    <MinSize><Height>280</Height><Width>280</Width></MinSize></Geometry></UI>
+    <MinSize><Height>280</Height><Width>280</Width></MinSize></Geometry>
+    <!-- CEP 12 HTML Extension Cookbook, High DPI Panel Icons: CEP discovers the @2X siblings. -->
+    <Icons><Icon Type="Normal">./Synco.png</Icon><Icon Type="RollOver">./Synco.png</Icon>
+      <Icon Type="DarkNormal">./Synco.png</Icon><Icon Type="DarkRollOver">./Synco.png</Icon></Icons></UI>
   </DispatchInfo></Extension></DispatchInfoList>
 </ExtensionManifest>

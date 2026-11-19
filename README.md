@@ -146,7 +146,7 @@ Open **Plugins → Install editor plugins** in the extracted Synco app. Click **
 | Editor | Where to open Synco | Media to select |
 | --- | --- | --- |
 | DaVinci Resolve Studio | Workspace → Workflow Integrations → Synco | Media Pool selection, or the current bin when the selection is empty |
-| DaVinci Resolve Free or Studio | Workspace → Scripts → Synco Sync | Media Pool selection or current bin, using the Python Utility script |
+| DaVinci Resolve Free or Studio | Workspace → Scripts → Synco Sync | Current timeline, selected Media Pool clips, or current bin, using the Python Utility script |
 | Adobe Premiere Pro 2026 | Window → Extensions → Synco | Project panel clips, or a bin and its descendants |
 
 In either panel, click **Read selection**, edit the detected device groups, choose a sequence name and click **Sync**. The progress bar shows analysis and export progress. **Cancel** stops the job. On success the panel imports FCP7 XML and opens the resulting timeline in the project where you selected the clips.

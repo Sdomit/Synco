@@ -717,12 +717,27 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
 
 def main():
     if sys.argv[1:2] == ["plugins"]:
-        from synco_plugins import manage_plugins
+        from synco_plugins import LABELS, apply, manage_plugins, status
         parser = argparse.ArgumentParser(prog="synco-cli plugins")
         action = parser.add_mutually_exclusive_group(required=True)
         action.add_argument("--install-detected", action="store_true", help="install plugins for detected editors")
         action.add_argument("--uninstall-all", action="store_true", help="remove plugins managed by this installation")
-        return manage_plugins(parser.parse_args(sys.argv[2:]).install_detected)
+        action.add_argument("action", nargs="?", choices=("install", "uninstall", "status"))
+        parser.add_argument("plugin", nargs="?", choices=LABELS)
+        args = parser.parse_args(sys.argv[2:])
+        if args.action is None:
+            if args.plugin:
+                parser.error("bulk actions do not take a plugin name")
+            return manage_plugins(args.install_detected)
+        if args.plugin is None:
+            parser.error(f"{args.action} requires a plugin name")
+        try:
+            if args.action != "status":
+                apply(args.plugin, args.action)
+            print(status(args.plugin))
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.exit(1, f"{exc}\n")
+        return 0
     if sys.argv[1:] == ["--clear-cache-settings"]:
         from PySide6.QtCore import QSettings
         from synco_plugins import guard_location
