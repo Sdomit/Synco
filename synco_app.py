@@ -1239,6 +1239,11 @@ class SyncoApp(QMainWindow):
         self.show_cut = view.addAction("Show rough cut")
         self.show_cut.setCheckable(True)
         self.show_cut.toggled.connect(self.refresh_cut)
+        plugins = bar.addMenu("&Plugins")
+        def editor_plugins():
+            from synco_plugin_dialog import PluginDialog
+            PluginDialog(self).exec()
+        action(plugins, "Install editor plugins...", editor_plugins)
         help_menu = bar.addMenu("&Help")
         action(help_menu, "About Synco", lambda: QMessageBox.about(
             self, "About Synco", f"Synco {synco_core.__version__}\nSynchronizes camera and recorder clips by audio."))

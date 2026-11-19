@@ -33,7 +33,7 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 Download `Synco-0.1.0-win64.zip` from [GitHub Releases](https://github.com/Sdomit/synco/releases). Extract the entire ZIP on Windows 10 or 11 x64. No installation is needed.
 
-The ZIP contains `Synco.exe`, `synco-cli.exe`, the Python and Qt runtime files, FFmpeg and FFprobe, the licence and third-party notices, and the Resolve utility script.
+The ZIP contains `Synco.exe`, `synco-cli.exe`, the Python and Qt runtime files, FFmpeg and FFprobe, the licence and third-party notices, and the offline editor plugin payloads.
 
 ## Quick start
 
@@ -130,15 +130,44 @@ python test_synco.py
 python test_formats.py
 python test_tools.py
 python test_distribution.py
+python test_plugins.py
 Remove-Item Env:QT_QPA_PLATFORM
 .\packaging\build.ps1
 ```
 
 The build writes `dist/Synco/` and a versioned win64 ZIP. Run `python synco_app.py` to launch from source. Run `python docs/make_images.py` to regenerate the documentation images.
 
-## Resolve integration
+## Editor plugins
 
-The Synco Sync utility uses the current Media Pool selection or bin, runs the packaged CLI, and imports an FCPXML timeline into the open project. Follow the [Resolve installation and usage guide](resolve/README.md).
+Open **Plugins → Install editor plugins** in the extracted Synco app. Click **Install** beside your editor and restart it. Keep the extracted Synco folder in place. If you move it, open the app there and click **Update** to refresh the CLI path.
+
+| Editor | Where to open Synco | Media to select |
+| --- | --- | --- |
+| DaVinci Resolve Studio | Workspace → Workflow Integrations → Synco | Media Pool selection, or the current bin when the selection is empty |
+| DaVinci Resolve Free or Studio | Workspace → Scripts → Synco Sync | Media Pool selection or current bin, using the Python Utility script |
+| Adobe Premiere Pro 2026 | Window → Extensions → Synco | Project panel clips, or a bin and its descendants |
+
+In either panel, click **Read selection**, edit the detected device groups, choose a sequence name and click **Sync**. The progress bar shows analysis and export progress. **Cancel** stops the job. On success the panel imports FCP7 XML and opens the resulting timeline in the project where you selected the clips.
+
+<img src="docs/images/resolve-panel.png" width="340" alt="Resolve Studio panel with camera and recorder clips assigned to editable device groups"> <img src="docs/images/premiere-panel.png" width="340" alt="Premiere panel showing progress for a sync job">
+
+These are browser renders of the panel HTML using sample selections and progress. The Studio installer copies Resolve’s own native module from its installed SDK. Windows can request approval for that ProgramData operation. The Utility script and the signed Premiere panel install per user. [Resolve installation guide](resolve/README.md) · [Premiere compatibility and signing](plugins/premiere/README.md)
+
+The panels start `synco-cli.exe serve` on demand. The service binds a random IPv4 loopback port and publishes its port and token in `%LOCALAPPDATA%/Synco/service.json`. Only local authenticated requests can submit jobs, read progress or cancel. It exits after ten idle minutes. Exported timelines remain in `%LOCALAPPDATA%/Synco/timelines` for manual import or recovery.
+
+<details>
+<summary>Local service API</summary>
+
+Send `X-Synco-Token` from the discovery record with every request to `http://127.0.0.1:<port>`. Job submissions use `Content-Type: application/json`.
+
+| Request | Response |
+| --- | --- |
+| `POST /groups` with `paths` | Job ID. The completed result maps each media path to its detected device. |
+| `POST /sync` with `paths` and `format` | Job ID. Optional fields include `groups` (path to device), `fps`, `sequence` and `names` (track ID to display name). The editor panels use `xml`. |
+| `GET /jobs/<id>` | Job state, `done`, `total`, `message`, estimated seconds remaining in `eta`, and the completed result. Sync results include `timeline_path`, a summary and per-clip status. |
+| `POST /jobs/<id>/cancel` | Current job state. Poll until the job reaches a terminal state. |
+
+</details>
 
 ## Contributing
 

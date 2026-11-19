@@ -1,0 +1,230 @@
+"""Authenticated loopback jobs for Synco's editor panels."""
+import hmac
+import json
+import re
+import secrets
+import shutil
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import synco_state
+import synco_cache
+import synco_core as core
+import synco_tools as tools
+
+
+def validate(body, grouping):
+    if not isinstance(body, dict):
+        raise ValueError("Expected a JSON object")
+    paths = body.get("paths")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 4096:
+        raise ValueError("Select between 1 and 4096 media files")
+    if any(not isinstance(p, str) or not Path(p).is_absolute() or "\0" in p for p in paths):
+        raise ValueError("Expected absolute media paths")
+    body["paths"] = list(dict.fromkeys(paths))
+    if grouping:
+        return
+    if any(Path(p).suffix.lower() not in core.MEDIA_EXTS for p in paths):
+        raise ValueError("Unsupported media format")
+    if body.get("format", "xml") not in [ext[1:] for ext, _ in core.EXPORTERS.values()]:
+        raise ValueError("Unknown timeline format")
+    for key in ("groups", "names"):
+        mapping = body.get(key, {})
+        if not isinstance(mapping, dict) or any(not isinstance(v, str) or not v.strip() for v in mapping.values()):
+            raise ValueError(f"Expected {key} to map strings to nonempty labels")
+    if set(body.get("groups", {})).difference(paths):
+        raise ValueError("Group assignments must refer to selected files")
+    fps = body.get("fps")
+    if fps is not None and (type(fps) not in (int, float) or not 0 < fps <= 240):
+        raise ValueError("Frame rate must be between 0 and 240")
+    if not isinstance(body.get("sequence", ""), str):
+        raise ValueError("Expected a sequence name")
+
+
+class Job:
+    def __init__(self):
+        self.data = dict(state="queued", done=0, total=100, message="Queued", eta=None, result=None)
+        self.cancel = threading.Event()
+        self.started = time.monotonic()
+        self.lock = threading.Lock()
+
+    def snapshot(self):
+        with self.lock:
+            return self.data.copy()
+
+    def update(self, **values):
+        with self.lock:
+            self.data.update(values)
+
+    def request_cancel(self):
+        with self.lock:
+            if self.data["state"] in ("queued", "running"):
+                self.cancel.set()
+                if self.data["state"] == "queued":
+                    self.data.update(state="cancelled", message="Cancelled", eta=None)
+
+    def stage(self, start, span):
+        def report(done, total, message):
+            if self.cancel.is_set():
+                raise InterruptedError("Cancelled")
+            elapsed = time.monotonic() - self.started
+            with self.lock:
+                pct = max(self.data["done"], min(99, int(start + span * done / max(1, total))))
+                self.data.update(done=pct, eta=round(elapsed * (100 - pct) / pct) if pct else None,
+                                 message=str(message))
+        return report
+
+    def run(self, body, grouping, output):
+        try:
+            with self.lock:
+                if self.cancel.is_set():
+                    return
+                self.data["state"] = "running"
+            self.stage(0, 0)(0, 1, "Reading media")
+            paths = [p for p in body["paths"] if Path(p).suffix.lower() in core.MEDIA_EXTS]
+            if not paths:
+                raise ValueError("The selection contains no supported audio or video files.")
+            infos, failures = tools.read_media(paths, progress=self.stage(0, 99 if grouping else 12))
+            if len(paths) < len(body["paths"]):
+                failures.append(f"Skipped {len(body['paths']) - len(paths)} unsupported items.")
+            groups = tools._groups(infos)
+            if grouping:
+                labels = core.device_labels(groups.values())
+                result = dict(groups={str(p): labels[g] for p, g in groups.items()}, warnings=failures)
+            else:
+                groups.update({Path(p): g for p, g in body.get("groups", {}).items()})
+                results = core.sync(groups, groups=groups, metadata=infos, detailed_progress=True,
+                                    progress=self.stage(12, 82), **synco_cache.preferences())
+                clips = [dict(path=str(r["path"]), status=clip_status(r), start=r["start"],
+                              confidence=r.get("confidence")) for r in results]
+                placed = sum(c["start"] is not None for c in clips)
+                if not placed:
+                    summary = "No clips could be placed. " + " ".join(failures)
+                    self.update(result=dict(timeline_path=None, files=[], summary=summary.strip(), clips=clips))
+                    raise ValueError(summary.strip())
+                output.mkdir(parents=True)
+                files = tools.sequence_entries(results, output, body.get("sequence") or tools.DEFAULT_SEQUENCE,
+                                               body.get("fps") or tools.auto_fps(results),
+                                               [body.get("format", "xml")], names=body.get("names"),
+                                               progress=self.stage(94, 5))
+                result = dict(timeline_path=str(files[0][0]), files=[str(f[0]) for f in files],
+                              summary=f"Placed {placed} of {len(clips)} clips.", clips=clips)
+            with self.lock:
+                if self.cancel.is_set():
+                    raise InterruptedError("Cancelled")
+                self.data.update(state="complete", done=100, message="Complete", eta=0, result=result)
+        except Exception as exc:
+            shutil.rmtree(output, ignore_errors=True)
+            self.update(state="cancelled" if self.cancel.is_set() else "error", message=str(exc), eta=None)
+
+
+def clip_status(result):
+    if result.get("error"):
+        return result["error"]
+    if result["start"] is None:
+        return "Ambiguous" if result.get("ambiguous") else "Unsynced"
+    if result.get("placement") in ("clock", "order", "timestamp"):
+        return core.placement_status(result)
+    return "Reference" if result.get("reference") else "Synced"
+
+
+class Server(ThreadingHTTPServer):
+    def __init__(self, folder):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.folder = folder
+        self.token = secrets.token_urlsafe(32)
+        self.jobs = {}
+        self.lock = threading.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sync")
+        self.last = time.monotonic()
+        self.timeout = .25
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "executor"):
+            self.executor.shutdown(wait=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(8)
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, value):
+        raw = json.dumps(value, allow_nan=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def dispatch(self):
+        s = self.server
+        host = f"127.0.0.1:{s.server_port}"
+        if self.headers.get_all("Host") != [host] or self.headers.get_all("Origin", []) not in ([], ["http://" + host]):
+            return self.reply(403, {"error": "Local requests only"})
+        token = self.headers.get("X-Synco-Token", "")
+        if not hmac.compare_digest(token.encode(), s.token.encode()):
+            return self.reply(401, {"error": "Authentication required"})
+        with s.lock:
+            s.last = time.monotonic()
+        if self.command == "GET" and self.path == "/health":
+            return self.reply(200, {"version": core.__version__})
+        if self.command == "POST" and self.path in ("/sync", "/groups"):
+            try:
+                length = int(self.headers.get("Content-Length", -1))
+                if not 0 < length <= 2**20 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("Expected a JSON body of at most 1 MiB")
+                body = json.loads(self.rfile.read(length))
+                grouping = self.path == "/groups"
+                validate(body, grouping)
+            except (TypeError, ValueError, RecursionError) as exc:
+                return self.reply(400, {"error": str(exc)})
+            key = uuid.uuid4().hex
+            job = Job()
+            with s.lock:
+                s.jobs[key] = job
+                s.executor.submit(job.run, body, grouping, s.folder / "timelines" / key)
+            return self.reply(202, {"id": key})
+        match = re.fullmatch(r"/jobs/([0-9a-f]{32})(/cancel)?", self.path)
+        if match and ((self.command == "POST") == bool(match[2])):
+            with s.lock:
+                job = s.jobs.get(match[1])
+            if job:
+                if match[2]:
+                    job.request_cancel()
+                return self.reply(200, job.snapshot())
+        return self.reply(404, {"error": "Unknown job or route"})
+
+    do_GET = do_POST = dispatch
+
+
+def serve(folder=None, idle=600):
+    folder = Path(folder) if folder else synco_state.directory()
+    record = folder / "service.json"
+    try:
+        with synco_state.exclusive(folder / "service.lock"), Server(folder) as server:
+            synco_state.write_json(record, dict(port=server.server_port, token=server.token))
+            try:
+                while True:
+                    server.handle_request()
+                    with server.lock:
+                        if time.monotonic() - server.last > idle and all(
+                            j.snapshot()["state"] not in ("queued", "running") for j in server.jobs.values()
+                        ):
+                            break
+                        if any(j.snapshot()["state"] in ("queued", "running") for j in server.jobs.values()):
+                            server.last = time.monotonic()
+            finally:
+                record.unlink(missing_ok=True)
+    except BlockingIOError:
+        pass  # Another editor won the simultaneous startup race.
+    return 0

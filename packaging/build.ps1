@@ -5,10 +5,15 @@ Push-Location -LiteralPath $root
 try {
     $version = & $Python -c 'import sys, synco_core; assert sys.version_info[:2] == (3,11) and sys.maxsize > 2**32; print(synco_core.__version__)'
     if ($LASTEXITCODE) { throw 'Build requires 64-bit Python 3.11 and the Synco requirements.' }
+    & $Python packaging/sign_premiere.py --version $version
+    if ($LASTEXITCODE) { throw 'Premiere panel signing failed.' }
     & $Python -m PyInstaller --clean --noconfirm --distpath dist --workpath build packaging/synco.spec
     if ($LASTEXITCODE) { throw 'PyInstaller build failed.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $folder = Join-Path $root 'dist/Synco'
+    foreach ($payload in 'plugins/premiere/Synco.zxp','plugins/shared/index.html','plugins/resolve/com.synco.resolve/manifest.xml') {
+        if (!(Test-Path -LiteralPath (Join-Path $folder $payload))) { throw "Missing editor payload: $payload" }
+    }
     $zip = Join-Path $root "dist/Synco-$version-win64.zip"
     $staged = Join-Path $root ("dist/" + [guid]::NewGuid() + ".zip")
     try {

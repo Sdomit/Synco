@@ -35,6 +35,8 @@ jobs:
       - name: Build the Windows ZIP
         shell: pwsh
         run: .\packaging\build.ps1
+      - name: Exercise the bundled panel and CLI
+        run: python test_plugins.py --bundle dist/Synco
       - name: Upload the Windows ZIP
         uses: softprops/action-gh-release@v2
         with:

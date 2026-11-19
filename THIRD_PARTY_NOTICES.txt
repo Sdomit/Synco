@@ -13,3 +13,13 @@ in the application folder. Source and licensing: https://www.qt.io/licensing/ope
 NumPy uses the BSD 3-Clause license. https://numpy.org/doc/stable/license.html
 OpenTimelineIO uses the Apache License 2.0. https://github.com/AcademySoftwareFoundation/OpenTimelineIO
 pyaaf2 uses the MIT license. https://github.com/markreidvfx/pyaaf2
+
+The Resolve Studio panel runs in the Electron runtime provided by DaVinci Resolve.
+Electron is MIT licensed. https://github.com/electron/electron/blob/main/LICENSE
+The installer copies Blackmagic Design's WorkflowIntegration.node from the user's
+installed Resolve SDK example. The Synco release contains no Resolve SDK binary.
+See the installed Support/Developer/Workflow Integrations/README.txt.
+
+Premiere Pro provides Adobe CEP, its Node runtime, and ExtendScript. Adobe
+ZXPSignCmd is a build-time tool. The release contains the signed Synco extension.
+Adobe tools and accompanying licenses: https://github.com/Adobe-CEP/CEP-Resources

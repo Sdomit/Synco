@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ExtensionManifest Version="7.0" ExtensionBundleId="com.synco.premiere" ExtensionBundleVersion="0.1.0" ExtensionBundleName="Synco">
+  <ExtensionList><Extension Id="com.synco.premiere.panel" Version="0.1.0"/></ExtensionList>
+  <ExecutionEnvironment>
+    <HostList><Host Name="PPRO" Version="[26.0,26.99]"/></HostList>
+    <LocaleList><Locale Code="All"/></LocaleList>
+    <RequiredRuntimeList><RequiredRuntime Name="CSXS" Version="12.0"/></RequiredRuntimeList>
+  </ExecutionEnvironment>
+  <DispatchInfoList><Extension Id="com.synco.premiere.panel"><DispatchInfo>
+    <Resources><MainPath>./index.html</MainPath><ScriptPath>./synco.jsx</ScriptPath>
+      <CEFCommandLine><Parameter>--enable-nodejs</Parameter></CEFCommandLine></Resources>
+    <Lifecycle><AutoVisible>true</AutoVisible></Lifecycle>
+    <UI><Type>Panel</Type><Menu>Synco</Menu><Geometry><Size><Height>600</Height><Width>420</Width></Size>
+    <MinSize><Height>280</Height><Width>280</Width></MinSize></Geometry></UI>
+  </DispatchInfo></Extension></DispatchInfoList>
+</ExtensionManifest>

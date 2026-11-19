@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Synco</title>
+<link rel="stylesheet" href="panel.css"><script defer src="host.js"></script><script defer src="panel.js"></script></head>
+<body><header><strong><span aria-hidden="true">≋</span> Synco</strong><small id="editor"></small></header>
+<main><h1>Sync selected bin</h1><p id="hint">Select clips or a bin in your editor, then read the selection.</p>
+<section><div class="heading"><h2>Media &amp; devices</h2><button id="load">Read selection</button></div>
+<div id="clips"><p class="empty">No media loaded</p></div></section>
+<section><h2>Timeline</h2><label>Sequence name<input id="sequence" value="Synco Multicam" maxlength="120"></label>
+<div class="fields"><label>Format<select id="format"><option value="xml">FCP7 XML</option></select></label>
+<label>Frame rate<input id="fps" type="number" min="0.001" max="240" step="any" placeholder="Auto"></label></div></section>
+<div class="actions"><button class="primary" id="sync" disabled>Sync</button><button id="cancel" disabled>Cancel</button></div>
+<progress id="progress" value="0" max="100"></progress><output id="status" aria-live="polite">Ready</output></main></body></html>

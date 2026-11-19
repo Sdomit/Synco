@@ -31,7 +31,7 @@ def group_paths(paths):
     return groups
 
 
-def run(resolve, install=SYNCO_INSTALL):
+def run(resolve, install=None):
     manager = resolve.GetProjectManager() if resolve else None
     project = manager.GetCurrentProject() if manager else None
     if not project:
@@ -46,7 +46,11 @@ def run(resolve, install=SYNCO_INSTALL):
     for folder, clips in groups.items():
         print(f"Synco: {folder} ({len(clips)} clips)", flush=True)
         paths.extend(str(p) for p in clips)
-    cli = Path(install) / "synco-cli.exe"
+    cli = Path(install or SYNCO_INSTALL) / "synco-cli.exe"
+    if install is None:
+        record = Path(os.environ["LOCALAPPDATA"]) / "Synco/plugins.json"
+        if record.is_file():
+            cli = Path(json.loads(record.read_text(encoding="utf-8"))["cli"])
     if not cli.is_file():
         print(f"Synco: Set SYNCO_INSTALL at the top of the script. Could not find {cli}.")
         return

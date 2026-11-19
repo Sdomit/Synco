@@ -716,6 +716,12 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
 
 
 def main():
+    if sys.argv[1:] == ["serve"]:
+        from synco_service import serve
+        return serve()
+    if sys.argv[1:2] == ["--resolve-panel-helper"]:
+        from synco_plugins import panel_helper
+        return panel_helper(sys.argv[2:])
     def frame_rate(value):
         fps = float(value)
         if not 0 < fps <= 240:
@@ -725,7 +731,7 @@ def main():
     def progress(done, total, message):
         print(f"[{done}/{total}] {message}", file=sys.stderr, flush=True)
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(epilog="Use synco-cli serve to start the local editor service.")
     formats = {ext[1:]: exporter for ext, exporter in core.EXPORTERS.values()}
     parser.add_argument("-o", "--output", type=Path, metavar="OUT")
     def format_list(value):

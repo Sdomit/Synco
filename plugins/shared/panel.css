@@ -1,0 +1,11 @@
+:root{color-scheme:dark;font:14px/1.45 "Segoe UI",sans-serif;background:#17191c;color:#e8edf0}
+*{box-sizing:border-box}body{margin:0}header{display:flex;align-items:center;justify-content:space-between;padding:13px 21px;border-bottom:1px solid #373b41;background:#202327}
+header strong{font-size:21px;letter-spacing:-.7px}header span{color:#79d3ba;font-size:25px;vertical-align:-1px}small,output,p{color:#b3bbc4}
+main{padding:18px 21px;max-width:760px;margin:auto}h1{font-size:23px;letter-spacing:-.6px;margin:0}p{margin:3px 0 16px}
+section{margin:12px 0;padding:14px;background:#222529;border:1px solid #383d43;border-radius:7px}h2{font-size:14px;margin:0 0 10px}
+.heading,.actions,.fields,.clip{display:flex;align-items:center;gap:10px}.heading{justify-content:space-between;margin-bottom:10px}.heading h2{margin:0}
+button,input,select{font:inherit;color:inherit;border:1px solid #4a5057;border-radius:4px;background:#292d32;padding:6px 10px}button{cursor:pointer}button:hover:enabled{border-color:#8ad8c2}button:disabled{opacity:.45;cursor:default}
+.primary{background:#85d9bd;color:#112e23;font-weight:650;border-color:transparent;min-width:90px}label{display:block;font-size:12px;color:#c3cbd1}
+label input,label select{display:block;width:100%;margin:4px 0 8px}.fields label{flex:1;min-width:0}input,select{background:#181b1e;font-size:13px}
+#clips{max-height:38vh;overflow:auto}.clip{border-top:1px solid #383d43;padding:5px 0}.clip span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.clip input{width:44%}.empty{margin:0;padding:8px 0}
+.actions{margin:15px 0 9px}progress{accent-color:#85d9bd;width:100%;height:8px}output{display:block;overflow-wrap:anywhere;margin-top:4px}
