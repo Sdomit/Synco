@@ -25,7 +25,7 @@ import numpy as np
 
 import synco_cache
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def _executable(name):

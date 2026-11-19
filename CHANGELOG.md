@@ -4,9 +4,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-19
+
+### Fixed
+
+- The Resolve Studio panel now prompts for clips when the Media Pool selection is empty.
+
+### Added
+
+- The Resolve Studio panel, Resolve Utility script and Premiere Pro panel can sync the current timeline or sequence into a new ` - Synced` copy. All three display the Synco logo.
+- The Resolve Utility window shows sync progress and supports cancellation.
+
 - Added a Windows installer with optional desktop and editor integrations. Uninstall can remove the integrations and clear local cache and settings. The portable ZIP remains available.
 - Added `synco-cli plugins --install-detected` and `--uninstall-all` for unattended editor plugin management.
-
 - Added offline editor installation, updates and removal from Synco’s Plugins menu.
 - Added a Resolve Studio Workflow Integration and a signed Premiere Pro 2026 CEP panel with editable device groups, cancellable sync jobs and automatic FCP7 XML import.
 - Added the authenticated local `serve` CLI mode. The Resolve Utility script can now find the CLI through the install record.
@@ -23,5 +33,6 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Automation** includes CLI watch and batch jobs, job logs and archiving, and a Resolve Media Pool utility.
 - **Windows distribution** includes a portable x64 ZIP with desktop and console executables, bundled FFmpeg tools and an opt-in update check.
 
-[Unreleased]: https://github.com/Sdomit/Synco/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Sdomit/Synco/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Sdomit/Synco/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Sdomit/Synco/releases/tag/v0.1.0

@@ -31,11 +31,11 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-For Windows 10 or 11 x64, the recommended download is **Synco-0.1.0-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
+For Windows 10 or 11 x64, the recommended download is **Synco-0.1.1-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
 
 The installer is unsigned. If SmartScreen shows **Windows protected your PC** when opening the installer from the official release, choose **More info** → **Run anyway**.
 
-For a portable installation, download **Synco-0.1.0-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
+For a portable installation, download **Synco-0.1.1-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
 
 ## Quick start
 
