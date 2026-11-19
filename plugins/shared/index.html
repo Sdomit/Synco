@@ -3,7 +3,10 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Synco</title>
 <link rel="stylesheet" href="panel.css"><script defer src="host.js"></script><script defer src="panel.js"></script></head>
-<body><header><strong><span aria-hidden="true">≋</span> Synco</strong><small id="editor"></small></header>
+<body><header><strong><svg aria-hidden="true" viewBox="0 0 60 60" width="30" height="30">
+<rect width="60" height="60" rx="12" fill="#16233f"/>
+<g fill="#4f8dff"><path id="bars" d="M7 17h3v6H7z M12 12.5h3v15h-3z M17 15.5h3v9h-3z M21.5 14h3v12h-3z M26 17h3v6h-3z M31 17h3v6h-3z M35.5 14h3v12h-3z M40 15.5h3v9h-3z M45 12.5h3v15h-3z M50 17h3v6h-3z"/></g>
+<use href="#bars" transform="translate(0 20)" fill="#ffb020"/></svg> Synco</strong><small id="editor"></small></header>
 <main><h1>Sync selected bin</h1><p id="hint">Select clips or a bin in your editor, then read the selection.</p>
 <section><div class="heading"><h2>Media &amp; devices</h2><button id="load">Read selection</button></div>
 <div id="clips"><p class="empty">No media loaded</p></div></section>

@@ -968,6 +968,18 @@ def test_false_accepts():
     print("a  0/60 false accepts, 0/60 placed, 0 ambiguous")
 
 
+def test_segment_boundary():
+    # Sub-second, high-pass excerpt straddling the reference FFT block boundary.
+    rng = np.random.default_rng(217)
+    samples = rng.standard_normal(243 * SR).astype(np.float32)
+    spectrum = np.fft.rfft(samples)
+    spectrum[:2000 * 243] = 0
+    samples = np.fft.irfft(spectrum)
+    first = 240 * SR - 1300
+    offset, score = find_offset(samples, samples[first:first + SR // 2], SR)
+    assert score > 0 and round(offset * SR) == first, (offset, score)
+
+
 def test_clock_rates():
     rng = np.random.default_rng(325)
     ref = speech(rng, 1200, SR)
@@ -1411,6 +1423,14 @@ def test_parallel_cancel():
 
 def test_devices_and_time():
     from datetime import datetime, timezone
+    settings = dict(has_video=True, video_codec="h264", width=1920, height=1080, fps=25,
+                    sample_rate=48000, channel_layout=["stereo"], channels=2)
+    devices = synco_core.detect_devices([
+        dict(settings, path="one.mp4", container="mp4"),
+        dict(settings, path="two.mov", container="mov"),
+        dict(settings, path="three.mov", container="mov", fps=50),
+    ])
+    assert devices["one.mp4"] == devices["two.mov"] != devices["three.mov"]
     stamp = datetime(2026, 4, 1, 9, tzinfo=timezone.utc).timestamp()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -1576,6 +1596,7 @@ def main():
     test_audio_channel_selection()
     test_cli()
     test_false_accepts()
+    test_segment_boundary()
     test_clock_rates()
     test_weak_drift()
     test_partial_overlap()

@@ -252,7 +252,7 @@ def detect_devices(infos):
         if not label:
             candidates = families.get((kind, family), ())
             label, serial = next(iter(candidates)) if len(candidates) == 1 else (family, serial)
-        signature = tuple(str(info.get(k)) for k in ("container", "video_codec", "width", "height",
+        signature = tuple(str(info.get(k)) for k in ("video_codec", "width", "height",
                                                       "fps", "sample_rate", "channel_layout", "channels"))
         key = (kind, label.casefold() if label else signature, serial)
         if group := info.get("group"):
@@ -555,6 +555,64 @@ def _peak(long, window, sr, cache):
     return peaks
 
 
+# Search successive four-minute lag ranges, usually at 1 kHz. The shared
+# tail contains a full query window so cuts at block boundaries are searchable.
+def _coarse_peaks(long, window, sr, cache):
+    stride = max(1, min(sr // 1000, len(window) // 128))
+    # Preserve high-pass material that has no usable low-frequency waveform.
+    # Inspect several short frames so a pause in one frame cannot choose the band.
+    size = min(1024, len(window))
+    last = len(window) - size
+    frames = np.stack([window[pos:pos + size] for pos in (0, last // 2, last)])
+    power = (np.abs(np.fft.rfft(frames * np.hanning(size))) ** 2).sum(axis=0)
+    low = math.ceil(100 * size / sr)
+    band = power[low:math.floor(3500 * size / sr) + 1].sum()
+    if power[low:size // (2 * stride) + 1].sum() < .02 * band:
+        stride = 1
+    rate = sr / stride
+    block = min(math.ceil(len(long) / stride), int(240 * rate))
+    tail = math.ceil(20 * rate)
+    n = _fft_size(block + 2 * tail)
+    key = ("blocks", stride)
+    if key not in cache:
+        with cache.get("lock", nullcontext()):
+            if key not in cache:
+                blocks = []
+                step = block * stride
+                for pos in range(0, len(long), step):
+                    if pool := getattr(_worker, "pool", None):
+                        pool.check()
+                    part = long[pos:pos + step + tail * stride]
+                    part = part[:len(part) // stride * stride].reshape(-1, stride).mean(axis=1)
+                    blocks.append(_phat(part, n, rate))
+                cache[key] = blocks
+    query = window[:len(window) // stride * stride].reshape(-1, stride).mean(axis=1)
+    spectrum = _phat(_taper(query, round(rate))[::-1], n, rate)
+    support = min(round(2 * rate), (len(query) + 1) // 2)
+    radius = round(.3 * rate)
+    peaks = []
+    for j, reference in enumerate(cache[key]):
+        if pool := getattr(_worker, "pool", None):
+            pool.check()
+        origin = j * block
+        first = support - len(query) if j == 0 else 0
+        end = min(block, len(long) // stride - origin - support + 1)
+        if end <= first:
+            break
+        zero = len(query) - 1
+        cc = np.abs(np.fft.irfft(reference * spectrum, n)[zero + first:zero + end])
+        median, scale = _noise(cc)
+        for _ in range(5):
+            index = int(cc.argmax())
+            score = (float(cc[index]) - median) / scale
+            # This lower cutoff only nominates lags for full-rate verification.
+            if score < 6:
+                break
+            peaks.append(((origin + first + index) * stride, score))
+            cc[max(0, index - radius):index + radius + 1] = 0
+    return sorted(peaks, key=lambda hit: hit[1], reverse=True)[:5]
+
+
 def _local(long, window, start, predicted, sr, spectra, fixed=False):
     width = len(window)
     margin = 2 * sr
@@ -613,13 +671,25 @@ def _match(a, b, sr, min_confidence, cache):
     ceiling = 1.6 * (math.sqrt(2 * math.log(2 * lags)) - 0.6745) / (1.4826 * 0.3991)
     spectra = {}
     windows = {start: short.samples[start:start + width] for start in starts}
+    segmented = len(long) >= 120 * sr
     for first in starts:
         if pool := getattr(_worker, "pool", None):
             pool.check()
-        peaks = _peak(long.samples, windows[first], sr, cache)
+        if segmented:
+            candidates = _coarse_peaks(long.samples, windows[first], sr, cache)
+            peaks = []
+            for predicted, _ in candidates:
+                lag, score = _local(long.samples, windows[first], first, predicted, sr, spectra)
+                if all(abs(lag - p[0]) > .3 * sr for p in peaks):
+                    peaks.append((lag, score, score))
+            peaks.sort(key=lambda p: p[1], reverse=True)
+        else:
+            peaks = _peak(long.samples, windows[first], sr, cache)
         matches = []
         single = None
         for lag, value, primary_score in peaks:
+            if segmented and primary_score < threshold:
+                continue
             offset = lag - first
             offsets, scores = [offset], [primary_score]
             missing = set(starts) - {first}
@@ -916,8 +986,30 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
         return stamp if stamp is not None else math.inf, i
 
     order = {i: recording_order(i) for i in audio}
-    # ponytail: sparse frontiers can still be quadratic; an unmatched pair needs one full FFT
-    # search per window. Cache one reference spectrum. Use fingerprints to shortlist long takes.
+    # Search recorder edges first. If two clips have direct matches and one
+    # lies inside a recorder searched by the other, reuse those edges. Two
+    # protruding clips may bridge a gap beyond either recorder's coverage.
+    recorders = {i for i in audio if not results[i]["info"]["has_video"] and len(audio[i]) >= 120 * sr}
+    direct, anchored, covered_by = {}, set(), {}
+    if len(recorders) > 1:
+        for ref in sorted(recorders):
+            children = [i for i in audio if i not in recorders and len(audio[i]) <= len(audio[ref])]
+            spectra = {"lock": threading.Lock()}
+
+            def search(i):
+                return i, _match(audio[ref], audio[i], sr, min_confidence, spectra)
+
+            def searching(i, waiting):
+                report(len(paths) + matched, f"Searching {Path(paths[ref]).name} for {Path(paths[i]).name}")
+
+            for i, hit in pool.ordered(search, children, searching):
+                matched += 1
+                direct[ref, i] = hit
+                offset, score, _ = hit
+                if score:
+                    anchored.add(i)
+                    if 0 <= offset and offset * sr + len(audio[i]) <= len(audio[ref]):
+                        covered_by[i] = ref
     while remaining:
         seed = min(remaining, key=lambda i: (-len(audio[i]), order[i]))
         remaining.remove(seed)
@@ -926,18 +1018,37 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
         frontier = [seed]
         while frontier and remaining:
             pairs, best = {}, {}
+
+            def consider(parent, i, hit):
+                offset, score, repeated = hit
+                if repeated:
+                    ambiguous.add(i)
+                if score and (i not in best or score > best[i][0]):
+                    best[i] = score, parent, offset
+
             for parent in frontier:
                 for i in remaining:
                     if (not single_camera and results[i]["group"] == results[parent]["group"]
                             and results[i]["info"]["has_video"]
                             and results[parent]["info"]["has_video"]):
                         continue
+                    if (parent, i) in direct:
+                        consider(parent, i, direct[parent, i])
+                        continue
+                    if (i, parent) in direct:
+                        offset, score, repeated = direct[i, parent]
+                        consider(parent, i, (-offset, score, repeated))
+                        continue
+                    if (parent in anchored and i in anchored and
+                            ((covered_by.get(parent), i) in direct or (covered_by.get(i), parent) in direct)):
+                        continue
                     long = parent if len(audio[parent]) >= len(audio[i]) else i
                     pairs.setdefault(long, []).append((min(len(audio[parent]), len(audio[i])), parent, i))
             comparisons = matched + sum(len(edges) for edges in pairs.values())
             # Each remaining pair can only be matched once. Tighten the upper
             # bound each round so the displayed percentage never goes backwards.
-            total = len(paths) + comparisons + math.comb(len(remaining), 2)
+            already_searched = sum(a in remaining and b in remaining for a, b in direct)
+            total = len(paths) + comparisons + math.comb(len(remaining), 2) - already_searched
 
             def jobs():
                 for edges in pairs.values():
@@ -954,12 +1065,9 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
                 report(len(paths) + matched,
                        f"{prefix} {Path(paths[job[1]]).name} ({matched + 1} of {comparisons})")
 
-            for parent, i, (offset, score, repeated) in pool.ordered(compare, jobs(), matching):
+            for parent, i, hit in pool.ordered(compare, jobs(), matching):
                 matched += 1
-                if repeated:
-                    ambiguous.add(i)
-                if score and (i not in best or score > best[i][0]):
-                    best[i] = score, parent, offset
+                consider(parent, i, hit)
             def fit(i):
                 score, parent, offset = best[i]
                 offset, slope = _clock_fit(audio[parent], audio[i], offset, sr, min_confidence)
