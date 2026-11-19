@@ -67,9 +67,10 @@ exports.job = async (id, cancel = false) => {
     return request(connections.get(id), cancel ? "POST" : "GET", "/jobs/" + id + (cancel ? "/cancel" : ""));
 };
 exports.release = id => { connections.delete(id); };
-exports.timeline = async id => {
+exports.completed = async id => {
     const job = await exports.job(id);
     if (job.state !== "complete" || !job.result.timeline_path)
         throw new Error("The timeline is not available.");
-    return job.result.timeline_path;
+    return job.result;
 };
+exports.timeline = async id => (await exports.completed(id)).timeline_path;

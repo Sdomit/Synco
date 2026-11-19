@@ -1,9 +1,17 @@
 const {contextBridge, ipcRenderer} = require("electron");
+async function invoke(name, ...args) {
+    let reply;
+    try { reply = await ipcRenderer.invoke("synco:" + name, ...args); }
+    catch (_) { throw new Error("The Resolve panel disconnected. Reopen Synco and try again."); }
+    if (reply.error) throw new Error(reply.error);
+    return reply.value;
+}
 contextBridge.exposeInMainWorld("synco", {
     name: "DaVinci Resolve Studio",
-    selection: () => ipcRenderer.invoke("synco:selection"),
-    openTimeline: (project, job) => ipcRenderer.invoke("synco:openTimeline", project, job),
-    start: (kind, body) => ipcRenderer.invoke("synco:start", kind, body),
-    job: (id, cancel) => ipcRenderer.invoke("synco:job", id, cancel),
-    release: id => ipcRenderer.invoke("synco:release", id)
+    selection: mode => invoke("selection", mode),
+    openTimeline: (context, job, duplicate) => invoke("openTimeline", context, job, duplicate),
+    restore: context => invoke("restore", context),
+    start: (kind, body) => invoke("start", kind, body),
+    job: (id, cancel) => invoke("job", id, cancel),
+    release: id => invoke("release", id)
 });

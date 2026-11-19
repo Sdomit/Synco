@@ -30,4 +30,15 @@ def write_icon(path):
 
 
 if __name__ == "__main__":
-    write_icon(Path(sys.argv[1]))
+    if sys.argv[1:] == ["--panels"]:
+        app = QApplication.instance() or QApplication([])
+        plugins = Path(__file__).resolve().parents[1] / "plugins"
+        resolve = plugins / "resolve/com.synco.resolve"
+        premiere = plugins / "premiere/com.synco.premiere"
+        write_icon(resolve / "Synco.ico")
+        for target, size in ((resolve / "Synco.png", 256), (premiere / "Synco.png", 23),
+                             (premiere / "Synco@2X.png", 46)):
+            if not make_logo(size).save(str(target), "PNG"):
+                raise OSError(f"Could not render {target}")
+    else:
+        write_icon(Path(sys.argv[1]))

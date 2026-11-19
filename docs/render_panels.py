@@ -23,7 +23,8 @@ def main():
             const groups = GROUPS;
             window.synco = {
                 name: NAME,
-                selection: async () => ({project: "Wedding", paths: Object.keys(groups)}),
+                restore: NAME === "Premiere Pro" ? null : async () => {},
+                selection: async () => ({project: "Wedding", name: "Ceremony", original: "1", paths: Object.keys(groups)}),
                 start: async kind => kind,
                 job: async id => id === "groups"
                     ? {state: "complete", done: 100, result: {groups, warnings: []}}
@@ -35,9 +36,9 @@ def main():
                                            .replace("NAME", json.dumps(name)), encoding="utf-8")
             page = browser.new_page(viewport={"width": 430, "height": 620}, device_scale_factor=1.5)
             page.goto((folder / "index.html").as_uri())
-            page.get_by_role("button", name="Read selection").click()
+            page.get_by_role("button", name="Read source").click()
             page.get_by_text("3 clips loaded").wait_for()
-            page.get_by_label("Sequence name").fill("Ceremony multicam")
+            page.get_by_text("Ceremony - Synced").wait_for()
             if slug == "premiere":
                 page.get_by_role("button", name="Sync", exact=True).click()
                 page.get_by_text("Matching Camera A and recorder", exact=False).wait_for()

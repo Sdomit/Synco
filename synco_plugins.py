@@ -18,8 +18,8 @@ ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 LABELS = {"resolve": "DaVinci Resolve Studio panel", "utility": "DaVinci Resolve Utility script",
           "premiere": "Adobe Premiere Pro panel"}
 SHARED = ("index.html", "panel.css", "panel.js", "service.js")
-RESOLVE_FILES = ("manifest.xml", "package.json", "main.js", "preload.js", "host.js")
-PREMIERE_FILES = ("CSXS/manifest.xml", "host.js", "synco.jsx", *SHARED)
+RESOLVE_FILES = ("manifest.xml", "package.json", "main.js", "preload.js", "host.js", "timeline.js", "Synco.ico", "Synco.png")
+PREMIERE_FILES = ("CSXS/manifest.xml", "host.js", "synco.jsx", "Synco.png", "Synco@2X.png", *SHARED)
 SUPPORT = Path("Blackmagic Design/DaVinci Resolve/Support")
 
 

@@ -7,11 +7,19 @@
 <rect width="60" height="60" rx="12" fill="#16233f"/>
 <g fill="#4f8dff"><path id="bars" d="M7 17h3v6H7z M12 12.5h3v15h-3z M17 15.5h3v9h-3z M21.5 14h3v12h-3z M26 17h3v6h-3z M31 17h3v6h-3z M35.5 14h3v12h-3z M40 15.5h3v9h-3z M45 12.5h3v15h-3z M50 17h3v6h-3z"/></g>
 <use href="#bars" transform="translate(0 20)" fill="#ffb020"/></svg> Synco</strong><small id="editor"></small></header>
-<main><h1>Sync selected bin</h1><p id="hint">Select clips or a bin in your editor, then read the selection.</p>
-<section><div class="heading"><h2>Media &amp; devices</h2><button id="load">Read selection</button></div>
+<main><h1 id="title">Sync current timeline</h1>
+<fieldset id="sources"><legend>Source</legend>
+<label><input type="radio" name="source" value="timeline" checked><span id="timelineLabel">Current timeline</span></label>
+<label><input type="radio" name="source" value="selected"><span>Selected clips</span></label>
+<label><input type="radio" name="source" value="bin"><span>Current bin</span></label></fieldset>
+<section><div class="heading"><h2>Media &amp; devices</h2><button id="load">Read source</button></div>
 <div id="clips"><p class="empty">No media loaded</p></div></section>
-<section><h2>Timeline</h2><label>Sequence name<input id="sequence" value="Synco Multicam" maxlength="120"></label>
+<section><h2>Timeline</h2><p id="destination">Read a source to see the new timeline name.</p>
+<label id="layoutOption" hidden>Track layout<select id="layout">
+<option value="devices">One track per device</option><option value="all">All audio channels and lanes</option>
+</select></label><p id="layoutHint" hidden>Camera picture and the first channel of each audio source.</p>
 <div class="fields"><label>Format<select id="format"><option value="xml">FCP7 XML</option></select></label>
-<label>Frame rate<input id="fps" type="number" min="0.001" max="240" step="any" placeholder="Auto"></label></div></section>
+<label>Frame rate<input id="fps" type="number" min="0.001" max="240" step="any" placeholder="Auto"></label></div>
+<label id="duplicateOption" hidden><input id="duplicate" type="checkbox"> Duplicate original first</label></section>
 <div class="actions"><button class="primary" id="sync" disabled>Sync</button><button id="cancel" disabled>Cancel</button></div>
-<progress id="progress" value="0" max="100"></progress><output id="status" aria-live="polite">Ready</output></main></body></html>
+<progress id="progress" value="0" max="100"></progress><output id="status" aria-live="polite">Ready</output><button id="back" hidden>Switch back to original timeline</button></main></body></html>
