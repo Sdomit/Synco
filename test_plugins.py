@@ -4,8 +4,10 @@ import http.client
 import json
 import os
 import py_compile
+import runpy
 import shutil
 import struct
+import sys
 import subprocess
 import tempfile
 import threading
@@ -14,7 +16,8 @@ import wave
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
@@ -22,6 +25,10 @@ from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 import synco_plugins as plugins
 import synco_service as service
 from synco_plugin_dialog import PluginDialog
+from synco_tools import main as cli_main
+
+utility = runpy.run_path(str(Path(__file__).parent / "resolve/Synco Sync.py"))
+editor = utility["editor"]
 
 
 def request(record, method, path, body=None, headers=None):
@@ -173,6 +180,21 @@ def test_install(root):
             assert plugins.status(key) == "Installed v" + plugins.__version__
             target = plugins.destination(key)
             assert target.is_relative_to(root)
+            if key == "utility":
+                support = target.parents[2] / "Synco"
+                module, logo = support / "synco_utility.py", support / "Synco.png"
+                assert list(target.parent.iterdir()) == [target]
+                assert set(support.iterdir()) == {module, logo}
+                assert module.read_bytes() == (plugins.ROOT / "resolve/synco_utility.py").read_bytes()
+                assert logo.read_bytes() == (plugins.ROOT / "plugins/resolve/com.synco.resolve/Synco.png").read_bytes()
+                with patch.dict(sys.modules):
+                    sys.modules.pop("synco_utility")
+                    installed = runpy.run_path(str(target))
+                    assert Path(installed["editor"].__file__) == module
+                logo.unlink()
+                assert plugins.status(key).startswith("Update available")
+                with patch.object(sys, "argv", ["synco-cli", "plugins", "install", "utility"]):
+                    assert cli_main() == 0 and png_size(logo) == (256, 256)
             if key == "resolve":
                 assert (target / native.name).read_bytes() == native.read_bytes()
                 manifest = ET.parse(target / "manifest.xml").find("Plugin")
@@ -219,8 +241,14 @@ def test_install(root):
             plugins.apply(key, "install")
             assert plugins.record()["cli"] == str(cli)
             assert plugins.record()["plugins"][key]["version"] == plugins.__version__
-            plugins.apply(key, "uninstall")
+            if key == "utility":
+                with patch.object(sys, "argv", ["synco-cli", "plugins", "uninstall", "utility"]):
+                    assert cli_main() == 0
+            else:
+                plugins.apply(key, "uninstall")
             assert not target.exists() and key not in plugins.record()["plugins"]
+            if key == "utility":
+                assert not support.exists()
         app = QApplication.instance() or QApplication([])
         dialog = PluginDialog()
         dialog.show()
@@ -254,6 +282,185 @@ def test_install(root):
             helper.assert_called_once_with("install")
             assert state.text().startswith("Installed v")
         dialog.close()
+
+
+def utility_project():
+    def item(path):
+        media = Mock(spec=["GetClipProperty"])
+        media.GetClipProperty.side_effect = {"File Path": path}.__getitem__
+        entry = Mock(spec=["GetMediaPoolItem"])
+        entry.GetMediaPoolItem.return_value = media
+        return entry
+
+    def timeline(name, uid, contents):
+        obj = Mock(spec=["GetName", "GetUniqueId", "GetTrackCount", "GetItemListInTrack",
+                         "DuplicateTimeline", "SetName", "SetTrackName"])
+        obj.GetName.return_value = name
+        obj.GetUniqueId.return_value = uid
+        obj.GetTrackCount.side_effect = lambda kind: len(contents[kind])
+        obj.GetItemListInTrack.side_effect = lambda kind, index: contents[kind][index-1]
+        return obj
+
+    contents = dict(video=[[item("C:/A.mov"), item(None)]],
+                    audio=[[item("C:\\a.mov")], [item("C:/b.wav")]])
+    original = timeline("Cut", "original", contents)
+    existing = [original, timeline("CUT - SYNCED", "existing", contents)]
+    imported = timeline("Cut - Synced 2", "new", dict(video=[[item("C:/A.mov")]], audio=[[item("C:/b.wav")]]))
+    copy = timeline("Cut - Original copy", "copy", contents)
+    original.DuplicateTimeline.return_value = copy
+    pool = Mock()
+    pool.GetSelectedClips.side_effect = RuntimeError("GetSelectedClips: No media item is selected.")
+    pool.GetCurrentFolder.return_value.GetClipList.return_value = [item("C:/bin.wav").GetMediaPoolItem()]
+    pool.ImportTimelineFromFile.return_value = imported
+    resolve = Mock()
+    project = resolve.GetProjectManager.return_value.GetCurrentProject.return_value
+    project.GetUniqueId.return_value = "project"
+    project.GetCurrentTimeline.return_value = original
+    project.GetMediaPool.return_value = pool
+    project.GetTimelineCount.side_effect = lambda: len(existing)
+    project.GetTimelineByIndex.side_effect = lambda index: existing[index-1]
+    return resolve, project, pool, original, imported
+
+
+def test_utility_timeline():
+    resolve, project, pool, original, new = utility_project()
+    try:
+        editor.read_source(project, "selected")
+    except editor.UtilityError as exc:
+        assert "Select media clips in the Media Pool" in str(exc)
+    else:
+        raise AssertionError("An empty selection was accepted")
+    pool.GetCurrentFolder.assert_not_called()
+    assert editor.read_source(project, "bin")["paths"] == ["C:/bin.wav"]
+    source = editor.read_source(project, "timeline")
+    assert source["paths"] == ["C:/A.mov", "C:/b.wav"]
+    assert source["hints"] == {"C:/A.mov": "Video 1", "C:/b.wav": "Audio 2"}
+    assert source["warnings"] == ["Skipped 1 items without source media."]
+    pool.GetSelectedClips.assert_called_once()
+    name = utility["sequence_name"]("", source)
+    assert name == "Cut - Synced"
+    assert utility["sequence_name"]("Custom", source) == utility["sequence_name"]("Custom - Synced", source)
+    result = dict(timeline_path="sync.xml", clips=[dict(path=p, start=0) for p in source["paths"]],
+                  track_names=dict(video=["Camera"], audio=["Recorder"]))
+    partial = Mock()
+    partial.GetTrackCount.return_value = 0
+    pool.ImportTimelineFromFile.side_effect = [partial, new]
+    assert editor.import_timeline(resolve, source, result, name, True) == "Created timeline 'Cut - Synced 2' with 2 clips on 2 tracks"
+    assert pool.ImportTimelineFromFile.call_args_list == [
+        call("sync.xml", dict(timelineName="Cut - Synced 2", importSourceClips=flag)) for flag in (False, True)]
+    pool.DeleteTimelines.assert_called_once_with([partial])
+    original.DuplicateTimeline.assert_called_once_with("Cut - Original copy")
+    assert new.SetTrackName.call_args_list == [call("video", 1, "Camera"), call("audio", 1, "Recorder")]
+    project.SetCurrentTimeline.assert_called_once_with(new)
+    resolve.OpenPage.assert_called_once_with("edit")
+    editor.restore(resolve, source)
+    project.SetCurrentTimeline.assert_called_with(original)
+    pool.ImportTimelineFromFile.side_effect = [original]
+    try:
+        editor.import_timeline(resolve, source, result, name, False)
+    except editor.UtilityError as exc:
+        assert "new timeline" in str(exc)
+    else:
+        raise AssertionError("Original timeline was accepted as a new import")
+    pool.DeleteTimelines.assert_called_once()
+    project.GetUniqueId.return_value = "other project"
+    try:
+        editor.import_timeline(resolve, source, result, name, True)
+    except editor.UtilityError as exc:
+        assert "project changed" in str(exc)
+    else:
+        raise AssertionError("Changed project was accepted")
+    original.SetName.assert_not_called()
+    original.SetTrackName.assert_not_called()
+    original.DuplicateTimeline.assert_called_once()
+
+
+def test_utility_window(outcome):
+    resolve, project, pool, original, new = utility_project()
+    items, events = {}, SimpleNamespace()
+    timer = SimpleNamespace(active=False)
+    timer.Start = lambda: setattr(timer, "active", True)
+    timer.Stop = lambda: setattr(timer, "active", False)
+    def widget(props):
+        widget = SimpleNamespace(**dict({"Text": "", "CurrentIndex": 0, "Checked": False}, **props))
+        widget.AddItems = lambda values: setattr(widget, "values", values)
+        if "ID" in props:
+            items[props["ID"]] = widget
+            setattr(events, props["ID"], SimpleNamespace())
+        return widget
+    def make_timer(props):
+        assert props["Interval"] == 250 and props["SingleShot"] is False
+        return timer
+    ui = SimpleNamespace(**{key: widget for key in ("Label", "CheckBox", "Button", "LineEdit", "ComboBox")},
+                         Timer=make_timer, VGroup=list, HGroup=list)
+    dispatcher = Mock()
+    dispatcher.AddWindow.return_value = SimpleNamespace(GetItems=lambda: items, On=events,
+                                                        Show=lambda: None, Hide=lambda: None)
+    events.SyncoSync = SimpleNamespace()
+    bridge = SimpleNamespace(UIDispatcher=lambda manager: dispatcher if manager is ui else None)
+    group = "a" * 32
+    sync = "b" * 32
+    paths = ["C:/A.mov", "C:/b.wav"]
+    groups = dict(zip(paths, ("Camera", "Recorder")))
+    hints = dict(zip(paths, ("Video 1", "Audio 2")))
+    result = dict(timeline_path="result.xml", clips=[dict(path=p, start=0) for p in paths],
+                  track_names=dict(video=["Camera"], audio=["Recorder"]))
+    polls = []
+    main_thread = threading.get_ident()
+    def request(method, route, body=None):
+        assert threading.get_ident() != main_thread
+        if route == "/groups":
+            assert method == "POST" and body == dict(paths=paths, hints=hints)
+            return {"id": group}
+        if route == "/jobs/" + group:
+            return dict(state="complete", done=100, result=dict(groups=groups, hints=hints, warnings=[]))
+        if route == "/sync":
+            assert method == "POST" and body == dict(paths=paths, hints=hints, groups=groups, format="xml",
+                                                      layout="devices", sequence="Cut - Synced")
+            return {"id": sync}
+        if route.endswith("/cancel"):
+            assert method == "POST" and outcome == "cancelled"
+            polls.append("cancel")
+            return {}
+        assert method == "GET" and route == "/jobs/" + sync
+        if not polls or outcome == "cancelled" and "cancel" not in polls:
+            polls.append("running")
+            return dict(state="running", done=37, message="Matching audio", eta=3)
+        polls.append(outcome)
+        return dict(state=outcome, done=100 if outcome == "complete" else 37, result=result, message=outcome.title())
+    client = Mock()
+    client.request.side_effect = request
+    def loop():
+        assert items["Source"].values == ["Current timeline", "Selected clips", "Current bin"]
+        assert items["Sequence"].PlaceholderText == "Cut - Synced"
+        events.Sync.Clicked({})
+        assert timer.active and items["Cancel"].Enabled
+        def tick():
+            dispatcher.On.Timeout({"who": "SyncoPoll"})
+            if items["Progress"].Text == "37%" and items["Cancel"].Enabled and outcome == "cancelled":
+                events.Cancel.Clicked({})
+            return not timer.active
+        until(tick)
+        assert "running" in polls and polls[-1] == outcome
+        assert items["Sync"].Enabled and not items["Cancel"].Enabled
+        if outcome == "complete":
+            assert items["Status"].Text == "<span>Created timeline &#x27;Cut - Synced 2&#x27; with 2 clips on 2 tracks</span>"
+            assert items["Progress"].Text == "100%" and not items["Back"].Hidden
+            events.Back.Clicked({})
+            project.SetCurrentTimeline.assert_called_with(original)
+        else:
+            assert items["Status"].Text == f"<span>{outcome.title()}</span>"
+            assert polls.count("cancel") == (outcome == "cancelled")
+            pool.ImportTimelineFromFile.assert_not_called()
+        original.SetName.assert_not_called()
+        original.SetTrackName.assert_not_called()
+        original.DuplicateTimeline.assert_not_called()
+        dispatcher.On.Timeout({})  # Already queued timeout after Stop.
+        events.SyncoSync.Close({})
+    dispatcher.RunLoop.side_effect = loop
+    with patch.object(editor, "Service", return_value=client):
+        utility["run"](resolve, fusion=SimpleNamespace(UIManager=ui), bmd=bridge)
+    dispatcher.ExitLoop.assert_called_once()
 
 
 def test_track_hints():
@@ -414,10 +621,14 @@ def test_bundle(root, bundle):
         for name in plugins.SHARED:
             assert archive.read(name) == (plugins.ROOT / "plugins/shared" / name).read_bytes()
     env = dict(os.environ, LOCALAPPDATA=str(root / "bundle-user"), SYNCO_CACHE_DIR=str(root / "bundle-cache"),
+               APPDATA=str(root / "bundle-roaming"),
                PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     folder = Path(env["LOCALAPPDATA"]) / "Synco"
-    folder.mkdir(parents=True)
-    (folder / "plugins.json").write_text(json.dumps({"cli": str(cli)}), encoding="utf-8")
+    for action in ("install", "uninstall"):
+        subprocess.run([cli, "plugins", action, "utility"], env=env, check=True, timeout=20)
+        files = sorted(p.name for p in Path(env["APPDATA"]).rglob("*") if p.is_file())
+        assert files == (["Synco Sync.py", "Synco.png", "synco_utility.py"] if action == "install" else [])
+    assert json.loads((folder / "plugins.json").read_text(encoding="utf-8"))["cli"] == str(cli)
     node = shutil.which("node")
     assert node, "The bundled panel smoke test requires Node"
     script = """
@@ -467,6 +678,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         test_track_hints()
+        test_utility_timeline()
+        for outcome in ("complete", "cancelled", "error"):
+            test_utility_window(outcome)
         test_device_xml(root)
         test_sources(root)
         test_service(root)

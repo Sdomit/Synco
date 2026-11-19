@@ -1,5 +1,6 @@
 """Install Synco's bundled editor integrations at the hosts' documented locations."""
 import ctypes
+from contextlib import suppress
 import json
 import os
 import shutil
@@ -50,6 +51,13 @@ def cli_path():
     return (Path(sys.executable).parent if getattr(sys, "frozen", False) else ROOT / "dist/Synco") / "synco-cli.exe"
 
 
+def utility_files(script):
+    support = script.parents[2] / "Synco"
+    return {support / "synco_utility.py": ROOT / "resolve/synco_utility.py",
+            support / "Synco.png": ROOT / "plugins/resolve/com.synco.resolve/Synco.png",
+            script: ROOT / "resolve/Synco Sync.py"}
+
+
 def signed_package():
     bundled = ROOT / "plugins/premiere/Synco.zxp"
     return bundled if bundled.is_file() else ROOT / "build/editor-plugins/Synco.zxp"
@@ -90,7 +98,7 @@ def status(key):
     target = destination(key)
     state = record()
     previous = state["plugins"].get(key, {})
-    if not target.exists():
+    if not target.exists() and (key != "utility" or not any(p.exists() for p in utility_files(target))):
         return "Not installed"
     version = previous.get("version")
     if key == "resolve":
@@ -103,8 +111,9 @@ def status(key):
             version = ET.parse(node).getroot().get("ExtensionBundleVersion")
     required = {"resolve": (*RESOLVE_FILES, *SHARED, "WorkflowIntegration.node"),
                 "premiere": (*PREMIERE_FILES, "META-INF/signatures.xml"), "utility": ()}
+    files = utility_files(target) if key == "utility" else (target / f for f in required[key])
     if (version == __version__ and previous.get("version") == version and
-            state.get("cli") == str(cli_path()) and all((target / f).is_file() for f in required[key])):
+            state.get("cli") == str(cli_path()) and all(f.is_file() for f in files)):
         return "Installed v" + version
     return "Update available" + (" (v" + version + ")" if version else "")
 
@@ -124,9 +133,6 @@ def check_package(archive):
 
 
 def stage(key, staged):
-    if key == "utility":
-        shutil.copyfile(ROOT / "resolve/Synco Sync.py", staged)
-        return
     staged.mkdir()
     if key == "resolve":
         plugin = ROOT / "plugins/resolve/com.synco.resolve"
@@ -167,10 +173,12 @@ def guard_location(target):
 
 def change_files(key, action):
     target = destination(key)
+    if key == "utility":
+        return change_utility(target, action)
     guard_location(target)
     if action == "uninstall" and not target.exists():
         return
-    if target.exists() and key != "utility":
+    if target.exists():
         marker = target / ("manifest.xml" if key == "resolve" else "CSXS/manifest.xml")
         if not marker.is_file():
             raise ValueError(f"The folder {target} lacks a Synco manifest. Check it before replacing it.")
@@ -194,6 +202,48 @@ def change_files(key, action):
             if backup.exists():
                 backup.rename(target)
             raise
+
+
+def change_utility(script, action):
+    files = utility_files(script)
+    support = script.parents[2] / "Synco"
+    cache = support / "__pycache__"
+    if action == "uninstall":
+        guard_location(cache)
+        files.update(dict.fromkeys(cache.glob("synco_utility.*.pyc")))
+    for path in files:
+        guard_location(path)
+        if path.exists() and not path.is_file():
+            raise ValueError(f"Expected a plugin file at {path}")
+    if action == "uninstall" and not any(path.exists() for path in files):
+        return
+    script.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".synco-", dir=script.parent, ignore_cleanup_errors=True) as tmp:
+        stage = Path(tmp)
+        backups, installed = {}, []
+        if action == "install":
+            for path, source in files.items():
+                shutil.copyfile(source, stage / path.name)
+            support.mkdir(parents=True, exist_ok=True)
+        try:
+            for path in files:
+                if path.exists():
+                    backup = stage / (path.name + ".old")
+                    path.rename(backup)
+                    backups[path] = backup
+                if action == "install":
+                    (stage / path.name).rename(path)
+                    installed.append(path)
+        except BaseException:
+            for path in reversed(installed):
+                path.unlink()
+            for path, backup in backups.items():
+                backup.rename(path)
+            raise
+    if action == "uninstall":
+        for folder in (cache, support):
+            with suppress(OSError):
+                folder.rmdir()  # Preserve any other files in the directory.
 
 
 def panel_helper(args):

@@ -18,6 +18,7 @@ if not ffdir:
 media_tools = [(str(Path(ffdir) / name), ".") for name in ("ffmpeg.exe", "ffprobe.exe")]
 data = [(str(root / "LICENSE"), "."), (str(root / "THIRD_PARTY_NOTICES.txt"), "."),
         (str(root / "resolve/Synco Sync.py"), "resolve"),
+        (str(root / "resolve/synco_utility.py"), "resolve"),
         (str(root / "resolve/README.md"), "resolve")]
 data += collect_data_files("opentimelineio")
 data += [(str(root / "plugins"), "plugins"),

@@ -716,6 +716,19 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
 
 
 def main():
+    if sys.argv[1:2] == ["plugins"]:
+        from synco_plugins import LABELS, apply, status
+        parser = argparse.ArgumentParser(prog="synco-cli plugins")
+        parser.add_argument("action", choices=("install", "uninstall", "status"))
+        parser.add_argument("plugin", choices=LABELS)
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            if args.action != "status":
+                apply(args.plugin, args.action)
+            print(status(args.plugin))
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.exit(1, f"{exc}\n")
+        return 0
     if sys.argv[1:] == ["serve"]:
         from synco_service import serve
         return serve()
@@ -731,7 +744,8 @@ def main():
     def progress(done, total, message):
         print(f"[{done}/{total}] {message}", file=sys.stderr, flush=True)
 
-    parser = argparse.ArgumentParser(epilog="Use synco-cli serve to start the local editor service.")
+    parser = argparse.ArgumentParser(epilog="Use synco-cli serve to start the local editor service, "
+                                     "or synco-cli plugins --help to manage editor plugins.")
     formats = {ext[1:]: exporter for ext, exporter in core.EXPORTERS.values()}
     parser.add_argument("-o", "--output", type=Path, metavar="OUT")
     def format_list(value):

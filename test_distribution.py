@@ -102,22 +102,27 @@ def test_resolve(root):
         path.parent.mkdir()
         path.touch()
     pool, items = fake_pool([*paths, paths[0], "", root / "offline.mov"])
-    assert utility["clip_paths"](pool) == paths
-    assert utility["group_paths"](paths) == {p.parent: [p] for p in paths}
+    editor = utility["editor"]
+    current = Mock()
+    current.GetMediaPool.return_value = pool
+    current.GetCurrentTimeline.return_value = None
+    source = editor.read_source(current, "bin")
+    assert source["paths"] == list(map(str, [*paths, root / "offline.mov"]))
+    assert source["warnings"] == ["Skipped 1 items without source media."]
     assert all(i.GetClipProperty.call_args.args == ("File Path",) for i in items)
     pool.GetSelectedClips.return_value = [items[1]]
-    assert utility["clip_paths"](pool) == paths[1:]
-    del pool.GetSelectedClips
-    assert utility["clip_paths"](pool) == paths
+    assert editor.read_source(current, "selected")["paths"] == [str(paths[1])]
     resolve = Mock()
     project = resolve.GetProjectManager.return_value.GetCurrentProject
     project.return_value = None
     with contextlib.redirect_stdout(io.StringIO()) as log:
         assert utility["run"](resolve) is None
-        project.return_value = Mock()
-        project.return_value.GetMediaPool.return_value = fake_pool([])[0]
-        assert utility["run"](resolve) is None
-    assert "project" in log.getvalue() and "No clips" in log.getvalue()
+        project.return_value = current
+        unavailable = Mock()
+        unavailable.UIDispatcher.side_effect = RuntimeError("UIManager unavailable")
+        assert utility["run"](resolve, bmd=unavailable) is None
+        assert "Using timeline source in the console" in log.getvalue()
+    assert "Open a Resolve project" in log.getvalue() and "Open a timeline" in log.getvalue()
 
 
 def live_import(file):
@@ -182,18 +187,41 @@ def smoke(bundle, root, results):
     project = resolve.GetProjectManager.return_value.GetCurrentProject.return_value
     pool, items = fake_pool(paths)
     project.GetMediaPool.return_value = pool
+    project.GetName.return_value = "Test"
+    project.GetCurrentTimeline.return_value = None
+    project.GetTimelineCount.return_value = 0
+    imported = Mock()
+    imported.GetName.return_value = "Test - Synced"
+    imported.GetTrackCount.side_effect = {"video": 1, "audio": 0}.__getitem__
+    timeline_items = [Mock() for item in items]
+    for item, media in zip(timeline_items, items):
+        item.GetMediaPoolItem.return_value = media
+    imported.GetItemListInTrack.return_value = timeline_items
     def inspect(path, options):
-        assert options == {"importSourceClips": False}
-        assert len(ET.parse(path).findall(".//resources/asset")) == len(paths)
-        return Mock()
+        assert options == {"timelineName": "Test - Synced", "importSourceClips": False}
+        sequence = ET.parse(path).find("sequence")
+        assert sequence.findtext("name") == "Test - Synced"
+        assert len(sequence.findall("media/*/track/clipitem")) == len(paths)
+        return imported
     pool.ImportTimelineFromFile.side_effect = inspect
-    with patch.dict(os.environ, env, clear=True):
-        assert utility["run"](resolve, bundle)
-        project.SetCurrentTimeline.assert_called_once()
-        resolve.OpenPage.assert_called_once_with("edit")
-        pool.GetSelectedClips.return_value = [items[0]]
-        assert utility["run"](resolve, bundle) is None
-        pool.ImportTimelineFromFile.assert_called_once()
+    # Capture just the service this test launches so it can release its temporary state.
+    launched = []
+    popen = subprocess.Popen
+    def start(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        launched.append(child)
+        return child
+    with patch.dict(os.environ, env, clear=True), patch.object(subprocess, "Popen", side_effect=start):
+        try:
+            assert utility["run"](resolve, bundle, mode="bin").startswith("Created timeline")
+            project.SetCurrentTimeline.assert_called_once_with(imported)
+            resolve.OpenPage.assert_called_once_with("edit")
+            assert utility["run"](resolve, bundle, mode="selected") is None
+            pool.ImportTimelineFromFile.assert_called_once()
+        finally:
+            for child in launched:
+                child.terminate()
+                child.wait(timeout=10)
 
 
 if __name__ == "__main__":
