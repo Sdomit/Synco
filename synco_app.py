@@ -287,6 +287,11 @@ def icon(name, color=MUTED, width=20):
     if name == "dot":
         p.setBrush(QColor(color))
         p.drawEllipse(QRectF(6, 6, 8, 8))
+    if name == "ring":
+        p.drawEllipse(QRectF(6, 6, 8, 8))
+    if name == "square":
+        p.setBrush(QColor(color))
+        p.drawRect(QRectF(6, 6, 8, 8))
     if name in ("triangle", "diamond"):
         p.setBrush(QColor(color))
         p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in {"triangle": ((10, 5), (15, 14), (5, 14)),
@@ -411,7 +416,8 @@ class ClipModel(QAbstractTableModel):
             return QColor(row.color if row.color in (RED, AMBER) else TEXT if col in (0, 7) else "#bcc0ca")
         if role == Qt.DecorationRole:
             if col == 7:
-                shape = {NAVY: "diamond", AMBER: "triangle", RED: "cross"}.get(row.color, "dot")
+                shape = "square" if row.values[5] == "manual" else {
+                    NAVY: "diamond", AMBER: "triangle", RED: "cross", MUTED: "ring"}.get(row.color, "dot")
                 return icon(shape, BLUE if row.color == NAVY else row.color)
             if col == 0:
                 return icon({"Video": "video", "Audio": "audio"}.get(row.values[2], "files"))

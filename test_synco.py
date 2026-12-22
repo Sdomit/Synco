@@ -24,7 +24,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog
 import synco_core
 import synco_cache
 import synco_tools
-from synco_app import (AMBER, BLUE, GRAY, NAVY, NO_POSITION, RED, TEXT, Cancelled, ExportDialog, SyncoApp,
+from synco_app import (AMBER, BLUE, GRAY, MUTED, NAVY, NO_POSITION, RED, TEXT, Cancelled, ClipModel, ClipRow, ExportDialog, SyncoApp,
                        configure, key_for, wedding_demo)
 from synco_playback import Mixer, active_tracks, clip_at, frame_timecode, grid_size
 from synco_core import (FFMPEG, _pathurl, _place_components, _snap_rate, export_xmeml, find_offset,
@@ -687,6 +687,17 @@ def test_gui_timeline():
         assert timeline.verticalScrollBar().value() > 0
         for size in (16, 24, 32, 48, 64, 256):
             assert QSize(size, size) in QApplication.windowIcon().availableSizes()
+
+
+def test_status_shapes():
+    model = ClipModel()
+    states = ((NAVY, ""), (BLUE, ""), (BLUE, "manual"), (AMBER, ""), (RED, ""), (MUTED, ""))
+    model.rows = [ClipRow(str(i), ("",) * 5 + (score, "", "", ""), (), color, {}, {}) for i, (color, score) in enumerate(states)]
+    masks = set()
+    for row in range(len(states)):
+        image = model.data(model.index(row, 7), Qt.DecorationRole).pixmap(20, 20).toImage()
+        masks.add(tuple(image.pixelColor(x, y).alpha() > 128 for y in range(image.height()) for x in range(image.width())))
+    assert len(masks) == len(states)
 
 
 def test_batch_dialog():
@@ -1600,6 +1611,7 @@ def main():
     test_gui_groups()
     test_gui_feedback()
     test_gui_timeline()
+    test_status_shapes()
     test_batch_dialog()
     test_player_export()
     test_gui_drop_keys()
