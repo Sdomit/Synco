@@ -21,7 +21,7 @@ finally:
     sys.path.pop(0)
 
 # Optional overrides for a manual install or a Resolve edition without UIManager.
-PLUGIN_VERSION = "0.1.2"
+PLUGIN_VERSION = "0.1.3"
 SYNCO_INSTALL = None
 CONSOLE_SOURCE = "timeline"  # "timeline", "selected", or "bin"
 CONSOLE_SEQUENCE = ""        # Default: current timeline/project name + " - Synced"

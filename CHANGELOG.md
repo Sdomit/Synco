@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
 ### Changed
 
 - Refreshed the interface with the bundled Inter typeface, a deeper dark palette, clearer button hierarchy, a joined Single/Multicam switch and grouped export options.
@@ -47,6 +49,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Automation** includes CLI watch and batch jobs, job logs and archiving, and a Resolve Media Pool utility.
 - **Windows distribution** includes a portable x64 ZIP with desktop and console executables, bundled FFmpeg tools and an opt-in update check.
 
-[Unreleased]: https://github.com/Sdomit/Synco/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Sdomit/Synco/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/Sdomit/Synco/releases/tag/v0.1.3
+[0.1.2]: https://github.com/Sdomit/Synco/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Sdomit/Synco/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Sdomit/Synco/releases/tag/v0.1.0
