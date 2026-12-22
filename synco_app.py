@@ -16,7 +16,7 @@ from math import ceil, floor
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QEventLoop, QModelIndex, QObject, QPointF, QRectF,
+from PySide6.QtCore import (QAbstractTableModel, QDir, QEvent, QEventLoop, QModelIndex, QObject, QPointF, QRectF,
                             QSettings, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
                            QPen, QPixmap, QPixmapCache, QPolygonF, QShortcut, QUndoCommand, QUndoStack)
@@ -34,8 +34,9 @@ import synco_tools as tools
 import synco_update
 from synco_playback import AudioTransport, CameraGrid, frame_timecode
 
-BG, PANEL, RAISED, BORDER = "#1e1f22", "#26272b", "#2f3036", "#3a3b41"
-TEXT, MUTED, BLUE, AMBER, RED, NAVY = "#e6e6e6", "#9a9ca3", "#4f8dff", "#ffb020", "#ff5c5c", "#2a4f9e"
+ASSETS = Path(__file__).resolve().with_name("assets")
+BG, PANEL, RAISED, BORDER = "#121317", "#1c1e23", "#2a2d34", "#2e3139"
+TEXT, MUTED, BLUE, AMBER, RED, NAVY = "#eceef2", "#a4a8b4", "#4f8dff", "#ffb020", "#ff5c5c", "#2a4f9e"
 GRAY = "#50535d"
 ISSUES_URL = synco_update.REPO + "/issues"
 SUPPORT_URL = "https://ko-fi.com/sarmaddomit"
@@ -43,65 +44,107 @@ IDLE_HINT = "Drop media files or a folder to detect cameras and audio recorders.
 NO_POSITION = "Nothing to export - no clip has a sync position"
 FPS_CHOICES = ("23.976", "24", "25", "29.97", "30", "50", "59.94", "60")
 COLUMNS = ("Name", "Device", "Type", "Duration", "Start", "Confidence", "Group", "Status", "Drift")
+CLIP = {BLUE: ("#2f5fb8", "#b7ceff", "#ffffff"), AMBER: ("#e39a12", "#5c3700", "#1f1500"),
+        NAVY: ("#24386c", "#8ba3dd", "#ffffff"), RED: (RED, RED, "#2a0808"),
+        GRAY: ("#3a3d47", "#9a9eab", "#ffffff")}
 QSS = """
-QWidget { color: #e6e6e6; }
-QMainWindow, QAbstractScrollArea, QStatusBar { background: #1e1f22; }
-QToolBar, QFrame#panel, QFrame#section, QMessageBox, QMenu, QComboBox QAbstractItemView {
-    background: #26272b; }
-QToolBar { border: 0; border-bottom: 1px solid #3a3b41; spacing: 4px; padding: 8px; }
-QToolBar::separator { background: #3a3b41; width: 1px; margin: 6px 4px; }
-QFrame#section { border-bottom: 1px solid #3a3b41; }
-QLabel#wordmark { font-size: 19pt; font-weight: 700; padding-right: 8px; }
-QLabel#heading { font-size: 11pt; font-weight: 600; }
-QLabel#secondary { color: #9a9ca3; }
-QPushButton, QLineEdit, QComboBox { border: 1px solid #3a3b41; border-radius: 6px;
-    padding: 4px 8px; min-height: 20px; background: #2f3036; }
-QPushButton:hover, QComboBox:hover { background: #383a42; border-color: #51545e; }
-QPushButton:pressed { background: #232429; }
-QPushButton:checked { background: #2a4f9e; color: white; border-color: #4f8dff; }
-QPushButton#mute:checked { background: #ffb020; color: #201a10; border-color: #ffb020; }
-QPushButton#solo:checked { background: #4f8dff; color: #101d35; border-color: #4f8dff; }
-QFrame#track QPushButton { padding: 0; min-height: 19px; border-radius: 3px; }
-QFrame#track QLineEdit { padding: 2px; min-height: 18px; }
-QFrame#track QLineEdit:read-only { border: none; background: transparent; }
-QFrame#track[selected="true"] { background: #30394a; }
-QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #4f8dff; }
-QPushButton#primary { background: #4f8dff; color: #101d35; font-weight: 700; border-color: #4f8dff; }
-QPushButton#primary:hover { background: #70a3ff; }
-QPushButton:disabled, QPushButton#primary:disabled { background: #292a2e; color: #757781; border-color: #36373d; }
-QLineEdit, QComboBox { background: #202125; selection-background-color: #2a4f9e; }
+QWidget { color: %(text)s; font-family: Inter, "Segoe UI"; }
+QMainWindow, QAbstractScrollArea, QStatusBar { background: %(bg)s; }
+QToolBar, QFrame#panel, QFrame#section, QMessageBox, QMenuBar, QStatusBar { background: %(panel)s; }
+QToolBar { border: 0; border-bottom: 1px solid %(border)s; spacing: 6px; padding: 8px 12px; }
+QToolBar::separator { background: transparent; width: 12px; }
+QFrame#section { border-bottom: 1px solid %(border)s; }
+QLabel#wordmark { font-size: 14pt; font-weight: 600; }
+QLabel#heading { font-size: 10pt; font-weight: 600; }
+QLabel#clock { font-size: 10.5pt; font-weight: 500; }
+QLabel#secondary { color: %(muted)s; }
+
+QPushButton { background: %(raised)s; border: 2px solid transparent; border-radius: 6px;
+    padding: 2px 10px; min-height: 22px; font-weight: 500; }
+QPushButton:hover { background: #353942; }
+QPushButton:pressed { background: #22252b; }
+QPushButton:checked { background: %(navy)s; color: white; }
+QPushButton:disabled { background: #202227; color: #717684; }
+QPushButton#primary { background: %(blue)s; color: #0b1430; font-weight: 600; padding: 2px 14px; }
+QPushButton#primary:hover { background: #76a5ff; }
+QPushButton#primary:pressed { background: #4a82ee; }
+QPushButton#primary:disabled { background: #202227; color: #717684; }
+QPushButton#ghost { background: transparent; }
+QPushButton#ghost:hover { background: %(raised)s; }
+QPushButton#ghost:pressed { background: #22252b; }
+QPushButton#ghost:checked { background: %(navy)s; }
+QPushButton#segmentLeft, QPushButton#segmentRight { background: %(bg)s; color: %(muted)s; }
+QPushButton#segmentLeft { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+QPushButton#segmentRight { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+QPushButton#segmentLeft:hover, QPushButton#segmentRight:hover { color: %(text)s; }
+QPushButton#segmentLeft:checked, QPushButton#segmentRight:checked { background: #3a3f4a; color: white; }
+QPushButton#mute:checked { background: %(amber)s; color: #201a10; }
+QPushButton#solo:checked { background: %(blue)s; color: #0b1430; }
+QPushButton:focus { border-color: #8fb3ff; }
+QPushButton#primary:focus { border-color: %(text)s; }
+
+QLineEdit, QComboBox, QDoubleSpinBox { background: %(bg)s; border: 1px solid #383b44; border-radius: 6px;
+    padding: 3px 8px; min-height: 22px; selection-background-color: %(navy)s; }
+QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover { border-color: #555a67; }
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border-color: %(blue)s; }
+QLineEdit:disabled, QComboBox:disabled { color: #717684; }
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 20px; border: 0; background: transparent; }
+QDoubleSpinBox::up-arrow { image: url(ui:up.svg); width: 12px; height: 12px; }
+QDoubleSpinBox::down-arrow { image: url(ui:down.svg); width: 12px; height: 12px; }
 QComboBox { padding-right: 20px; }
 QComboBox::drop-down { width: 20px; border: 0; }
 QComboBox::down-arrow { image: none; }
-QComboBox QAbstractItemView, QMenu { border: 1px solid #474950; padding: 4px; selection-background-color: #2a4f9e; }
-QMenu::item { padding: 6px 16px; border-radius: 4px; }
-QMenu::item:selected { background: #2a4f9e; }
-QTableView { background: #26272b; alternate-background-color: #292a2e; border: 0;
-    selection-background-color: #304a74; selection-color: #ffffff; outline: 0; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #717684; border-radius: 4px; background: %(bg)s; }
+QCheckBox::indicator:hover, QCheckBox::indicator:focus { border-color: #8fb3ff; }
+QCheckBox::indicator:checked { background: %(blue)s; border-color: %(blue)s; image: url(ui:check.svg); }
+QCheckBox::indicator:checked:focus { border-color: %(text)s; }
+QCheckBox::indicator:disabled { background: #202227; border-color: #383b44; }
+
+QFrame#track QPushButton { padding: 0; min-height: 20px; border-radius: 4px; }
+QFrame#track QLineEdit { padding: 2px; min-height: 18px; }
+QFrame#track QLineEdit:read-only { border: none; background: transparent; }
+QFrame#track[selected="true"] { background: #243357; }
+
+QMenuBar::item { padding: 5px 9px; border-radius: 4px; background: transparent; }
+QMenuBar::item:selected { background: %(raised)s; }
+QMenu, QComboBox QAbstractItemView { background: #23262c; border: 1px solid #434752; padding: 4px;
+    selection-background-color: %(navy)s; }
+QMenu::item { padding: 6px 20px; border-radius: 4px; }
+QMenu::item:selected { background: %(navy)s; }
+QMenu::item:disabled { color: #717684; }
+QMenu::separator { height: 1px; background: #383b44; margin: 4px 8px; }
+QToolTip { background: #2a2d34; color: %(text)s; border: 1px solid #434752; padding: 4px 6px; }
+
+QTableView { background: %(panel)s; border: 1px solid transparent; selection-background-color: #243f78;
+    selection-color: #ffffff; outline: 0; }
+QTableView:focus { border-color: #4168b5; }
 QTableView::item { padding: 0 6px; border: none; }
-QTableView::item:selected { border-bottom: 1px solid #4f8dff; }
-QHeaderView, QTableCornerButton::section { background: #202125; border: 0; }
-QHeaderView::section { background: #202125; color: #aeb0b8; border: 0;
-    border-bottom: 1px solid #3a3b41; padding: 6px 8px; font-weight: 600; }
-QFrame#card { background: #2b2c31; border: 1px solid #3a3b41; border-radius: 8px; }
-QSplitter::handle { background: #151619; height: 4px; }
-QSplitter::handle:hover { background: #4f8dff; }
-QScrollBar { background: #202125; border: none; }
+QHeaderView, QTableCornerButton::section { background: %(panel)s; border: 0; }
+QHeaderView::section { background: %(panel)s; color: %(muted)s; border: 0;
+    border-bottom: 1px solid %(border)s; padding: 7px 8px; font-size: 8.5pt; font-weight: 500; }
+QFrame#card { background: #23262c; border: 1px solid #383b44; border-radius: 10px; }
+
+QSplitter::handle { background: #0b0c0e; }
+QSplitter::handle:hover { background: %(blue)s; }
+QScrollBar { background: transparent; border: none; }
 QScrollBar:vertical { width: 12px; } QScrollBar:horizontal { height: 12px; }
-QScrollBar::handle { background: #555760; border-radius: 4px; margin: 2px; }
+QScrollBar::handle { background: #4d515d; border-radius: 4px; margin: 2px; }
+QScrollBar::handle:hover { background: #717684; }
 QScrollBar::handle:vertical { min-height: 24px; } QScrollBar::handle:horizontal { min-width: 24px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-QSlider::groove:horizontal { height: 4px; background: #43454d; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #4f8dff; border-radius: 2px; }
-QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; background: #97baff; }
-QProgressBar { border: none; background: #3a3b41; border-radius: 3px; }
-QProgressBar::chunk { background: #4f8dff; border-radius: 3px; }
-QToolTip { background: #31333a; color: #e6e6e6; border: 1px solid #52545c; padding: 4px; }
-QStatusBar { border-top: 1px solid #3a3b41; padding: 4px 8px; }
+QSlider::groove:horizontal { height: 4px; background: #383b44; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: %(blue)s; border-radius: 2px; }
+QSlider::handle:horizontal { width: 14px; margin: -5px 0; border-radius: 7px; background: %(text)s; }
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus { background: #8fb3ff; }
+QProgressBar { border: none; background: #383b44; border-radius: 3px; }
+QFrame#track QProgressBar, QFrame#track QProgressBar::chunk { border-radius: 1px; }
+QProgressBar::chunk { background: %(blue)s; border-radius: 3px; }
+QStatusBar { border-top: 1px solid %(border)s; }
 QStatusBar::item { border: none; }
-QFrame#drop { background: transparent; border: 3px solid #4f8dff; }
-"""
+QFrame#drop { background: transparent; border: 3px solid %(blue)s; }
+""" % dict(bg=BG, panel=PANEL, raised=RAISED, border=BORDER, text=TEXT, muted=MUTED, blue=BLUE, amber=AMBER, navy=NAVY)
 
 
 class Cancelled(Exception):
@@ -211,8 +254,8 @@ class AboutDialog(QDialog):
 
 
 @lru_cache(maxsize=64)
-def icon(name, color=MUTED):
-    pix = QPixmap(40, 40)
+def icon(name, color=MUTED, width=20):
+    pix = QPixmap(2 * width, 40)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.scale(2, 2)
@@ -228,9 +271,8 @@ def icon(name, color=MUTED):
         "export": [[(10,12),(10,2)],[(6,6),(10,2),(14,6)],[(3,11),(3,17),(17,17),(17,11)]],
         "video": [[(3,5),(13,5),(13,15),(3,15),(3,5)],[(13,9),(18,6),(18,14),(13,11)]],
         "audio": [[(5,10),(5,12),(7,15),(10,16),(13,15),(15,12),(15,10)],[(10,16),(10,18)]],
-        "media": [[(2,4),(18,4),(18,16),(2,16),(2,4)],[(7,4),(7,16)]],
-        "timeline": [[(2,4),(18,4)],[(3,9),(10,9)],[(8,14),(17,14)]],
         "search": [[(12,12),(17,17)]], "missing": [[(10,4),(10,11)],[(10,14),(10,15)]],
+        "cross": [[(6,6),(14,14)],[(14,6),(6,14)]],
         "play": [[(6,3),(16,10),(6,17),(6,3)]], "pause": [[(7,4),(7,16)],[(13,4),(13,16)]],
         "stop": [[(4,4),(16,4),(16,16),(4,16),(4,4)]],
         "start": [[(4,4),(4,16)],[(15,4),(7,10),(15,16),(15,4)]],
@@ -245,6 +287,10 @@ def icon(name, color=MUTED):
     if name == "dot":
         p.setBrush(QColor(color))
         p.drawEllipse(QRectF(6, 6, 8, 8))
+    if name in ("triangle", "diamond"):
+        p.setBrush(QColor(color))
+        p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in {"triangle": ((10, 5), (15, 14), (5, 14)),
+                                                          "diamond": ((10, 5), (15, 10), (10, 15), (5, 10))}[name]]))
     p.end()
     pix.setDevicePixelRatio(2)
     return QIcon(pix)
@@ -253,10 +299,15 @@ def icon(name, color=MUTED):
 def configure(app):
     app.setStyle("Fusion")
     if os.name == "nt" and app.platformName() == "offscreen" and "Segoe UI" not in QFontDatabase.families():
-        for face in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf", "consola.ttf"):
+        for face in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
             QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"], "Fonts", face)))
-    font = QFont("Segoe UI")
-    font.setPointSizeF(9.5)
+    for face in ("Regular", "Medium", "SemiBold"):
+        QFontDatabase.addApplicationFont(str(ASSETS / "fonts" / f"Inter-{face}.ttf"))
+    QDir.setSearchPaths("ui", [str(ASSETS)])
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    font = QFont(["Inter", "Segoe UI"])
+    font.setPointSizeF(9)
+    font.setFeature(QFont.Tag("tnum"), 1)
     app.setFont(font)
     palette = app.palette()
     for role, color in ((QPalette.Window, PANEL), (QPalette.Base, BG), (QPalette.Button, RAISED),
@@ -360,7 +411,8 @@ class ClipModel(QAbstractTableModel):
             return QColor(row.color if row.color in (RED, AMBER) else TEXT if col in (0, 7) else "#bcc0ca")
         if role == Qt.DecorationRole:
             if col == 7:
-                return icon("dot", BLUE if row.color == NAVY else row.color)
+                shape = {NAVY: "diamond", AMBER: "triangle", RED: "cross"}.get(row.color, "dot")
+                return icon(shape, BLUE if row.color == NAVY else row.color)
             if col == 0:
                 return icon({"Video": "video", "Audio": "audio"}.get(row.values[2], "files"))
 
@@ -480,7 +532,7 @@ class TrackHeader(QFrame):
             toggle.setObjectName(label.lower())
             toggle.setToolTip(label)
             toggle.setAccessibleName(f"{label} {track['name']}")
-            toggle.setFixedWidth(22)
+            toggle.setFixedWidth(24)
             toggle.setCheckable(True)
             toggle.setChecked(tid in state)
             toggle.toggled.connect(lambda checked, s=state: self.toggle(timeline, s, checked))
@@ -519,7 +571,7 @@ class Timeline(QAbstractScrollArea):
     seekRequested = Signal(float)
     scrubStarted = Signal()
     scrubFinished = Signal()
-    gutter, ruler, lane_height = 182, 48, 44
+    gutter, ruler, lane_height = 190, 48, 44
 
     def __init__(self):
         super().__init__()
@@ -793,9 +845,10 @@ class Timeline(QAbstractScrollArea):
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(bar.color))
+        fill, wave, ink = CLIP.get(bar.color, CLIP[GRAY])
+        p.setBrush(QColor(fill))
         left, right = max(-8, -offset), min(width + 8, bar.width - offset)
-        p.drawRoundedRect(QRectF(left, 0, right - left, height), 4, 4)
+        p.drawRoundedRect(QRectF(left, 0, right - left, height), 5, 5)
         samples = bar.row.result.get("envelope")
         if samples is not None and len(samples) and bar.width > 4:
             paths = self.waves.setdefault(bar.row.key, {})
@@ -808,24 +861,28 @@ class Timeline(QAbstractScrollArea):
                 fragment = samples[first:last]
                 peaks = np.maximum.reduceat(fragment, np.arange(0, len(fragment), stride))
                 points = [(2 + min(len(samples), first + (i + .5) * stride) * scale - offset,
-                           float(v) * height * .38) for i, v in enumerate(peaks)]
-                path = QPainterPath()
-                path.moveTo(2 + first * scale - offset, height / 2)
+                           float(v) * 9) for i, v in enumerate(peaks)]
+                path, middle = QPainterPath(), height - 11
+                path.moveTo(2 + first * scale - offset, middle)
                 for x, v in points:
-                    path.lineTo(x, height / 2 - v)
-                path.lineTo(2 + last * scale - offset, height / 2)
+                    path.lineTo(x, middle - v)
+                path.lineTo(2 + last * scale - offset, middle)
                 for x, v in reversed(points):
-                    path.lineTo(x, height / 2 + v)
+                    path.lineTo(x, middle + v)
                 path.closeSubpath()
                 paths[tile] = path
-            p.fillPath(paths[tile], QColor(255, 255, 255, 90))
+            p.fillPath(paths[tile], QColor(wave))
         name = bar.row.values[0]
+        font = p.font()
+        font.setPointSizeF(8.25)
+        font.setWeight(QFont.Medium)
+        p.setFont(font)
         name_width = p.fontMetrics().horizontalAdvance(name)
         if offset < name_width + 12 and name_width + 12 <= bar.width:
-            p.setPen(QColor("#13233e" if bar.color in (BLUE, AMBER) else "#ffffff"))
-            p.drawText(QRectF(6 - offset, 1, name_width + 4, height), Qt.AlignLeft | Qt.AlignTop, name)
+            p.setPen(QColor(ink))
+            p.drawText(QRectF(6 - offset, 1, name_width + 4, 15), Qt.AlignLeft | Qt.AlignVCenter, name)
         elif bar.color == RED:
-            p.setPen(QColor(BG))
+            p.setPen(QColor(ink))
             p.drawText(QRectF(0, 0, width, height), Qt.AlignCenter, "!")
         p.end()
         self.tiles[key] = QPixmapCache.insert(pix)
@@ -838,7 +895,7 @@ class Timeline(QAbstractScrollArea):
         text_left = Qt.AlignLeft | Qt.AlignVCenter
         sx, sy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
         first_y = self.ruler - sy
-        p.fillRect(0, 0, w, self.ruler, QColor("#222327"))
+        p.fillRect(0, 0, w, self.ruler, QColor(PANEL))
         p.fillRect(0, self.ruler, self.gutter, h, QColor(PANEL))
         p.setPen(QColor(MUTED))
         p.drawText(12, 0, self.gutter - 16, self.ruler, text_left, "Tracks")
@@ -849,7 +906,7 @@ class Timeline(QAbstractScrollArea):
             label, glyph = self.lanes[i]
             y = first_y + self.lane_height * i
             if i % 2 == 0:
-                p.fillRect(self.gutter, y, w, self.lane_height, QColor("#232428"))
+                p.fillRect(self.gutter, y, w, self.lane_height, QColor("#17191d"))
             p.setPen(QColor(BORDER))
             p.drawLine(0, y + self.lane_height - 1, w, y + self.lane_height - 1)
             if label and glyph == "missing":
@@ -866,7 +923,7 @@ class Timeline(QAbstractScrollArea):
         for tick in range(ceil(left / step), ceil((left + (w - self.gutter) / self.pps) / step) + 1):
             t = tick * step
             x = round(self.gutter + (t - left) * self.pps)
-            p.setPen(QColor("#323338"))
+            p.setPen(QColor("#282b32"))
             p.drawLine(x, 22, x, h)
             p.setPen(QColor(MUTED))
             p.drawText(x + 4, 2, 110, 20, text_left, timecode(t, step < 1))
@@ -907,8 +964,10 @@ class Timeline(QAbstractScrollArea):
                 p.drawPixmap(QPointF(rect.left() + 512 * tile, rect.top()), pix)
             if bar.row.key in self.selected:
                 p.setBrush(Qt.NoBrush)
-                p.setPen(QPen(QColor("#ff7a00"), 2))
-                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 4, 4)
+                p.setPen(QPen(QColor(BG), 4))
+                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 5, 5)
+                p.setPen(QPen(QColor("#ffffff"), 2))
+                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 5, 5)
         p.setClipping(False)
         if self.drop_mark is not None:
             x = self.gutter + round(self.drop_mark * self.pps) - sx
@@ -919,32 +978,33 @@ class Timeline(QAbstractScrollArea):
         p.drawLine(0, self.ruler - 1, w, self.ruler - 1)
         x = self.gutter + round(self.playhead * self.pps) - sx
         if self.headers and x >= self.gutter:
-            p.setPen(QPen(QColor(BLUE), 2))
+            p.setPen(QPen(QColor(0, 0, 0, 140), 4))
+            p.drawLine(x, self.ruler, x, h)
+            p.setPen(QPen(QColor("#ffffff"), 1.5))
             p.drawLine(x, 0, x, h)
-            p.setBrush(QColor(BLUE))
-            p.drawPolygon(QPolygonF([QPointF(x-4, 0), QPointF(x+4, 0), QPointF(x, 7)]))
+            p.setBrush(QColor("#ffffff"))
+            p.drawPolygon(QPolygonF([QPointF(x-5, 0), QPointF(x+5, 0), QPointF(x, 8)]))
         p.end()
 
 
-def button(text, callback, glyph=None, primary=False):
-    widget = QPushButton(text)
+def button(text, callback, glyph=None, name=""):
+    widget = QPushButton(text, objectName=name)
     if glyph:
-        widget.setIcon(icon(glyph, "#13233e" if primary else "#c3c6cf"))
-    if primary:
-        widget.setObjectName("primary")
+        width = 24 if text else 20  # Qt has no icon-to-text gap setting, so the pixmap carries it.
+        art = QIcon(icon(glyph, "#0b1430" if name == "primary" else "#d3d6de", width))
+        art.addPixmap(icon(glyph, "#717684", width).pixmap(width, 20), QIcon.Disabled)
+        widget.setIcon(art)
+        widget.setIconSize(QSize(width * 4 // 5, 16))
     widget.clicked.connect(callback)
     return widget
 
 
-def section(title, glyph):
+def section(title):
     frame = QFrame()
     frame.setObjectName("section")
     layout = QHBoxLayout(frame)
     layout.setContentsMargins(12, 6, 12, 6)
     layout.setSpacing(8)
-    mark = QLabel()
-    mark.setPixmap(icon(glyph, BLUE).pixmap(18, 18))
-    layout.addWidget(mark)
     name = QLabel(title)
     name.setObjectName("heading")
     layout.addWidget(name)
@@ -1026,9 +1086,23 @@ class ExportDialog(QDialog):
         super().__init__(window)
         self.window = window
         self.setWindowTitle("Export sequence")
-        self.resize(660, 610)
+        self.resize(720, 640)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(8)
+
+        def group(title, note=""):
+            if layout.count():
+                layout.addSpacing(12)
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title, objectName="heading"))
+            row.addWidget(QLabel(note, objectName="secondary"), 1)
+            layout.addLayout(row)
+
+        group("Formats")
         formats = QGridLayout()
+        formats.setHorizontalSpacing(20)
+        formats.setColumnStretch(1, 1)
         self.formats = {}
         for row, (title, (ext, _)) in enumerate(synco_core.EXPORTERS.items()):
             check = QCheckBox(title)
@@ -1039,7 +1113,10 @@ class ExportDialog(QDialog):
             detail.setObjectName("secondary")
             formats.addWidget(detail, row, 1)
         layout.addLayout(formats)
+        group("Sequence")
         form = QFormLayout()
+        form.setHorizontalSpacing(20)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.sequence = QLineEdit(window.sequence.text())
         self.project = QLineEdit(window.project_name)
         self.project.setPlaceholderText(self.sequence.text())
@@ -1048,30 +1125,41 @@ class ExportDialog(QDialog):
         self.fps = RateBox()
         self.fps.addItems([window.fps.itemText(i) for i in range(window.fps.count())])
         self.fps.setCurrentIndex(window.fps.currentIndex())
+        self.fps.setMaximumWidth(140)
         form.addRow("Sequence name", self.sequence)
         form.addRow("Frame rate", self.fps)
         self.path = QLineEdit()
         self.folder = Path(window.settings.value("exportFolder", str(Path.home() / "Documents")))
         self.custom_path = False
         row = QHBoxLayout()
+        row.setSpacing(6)
         row.addWidget(self.path)
         row.addWidget(button("Folder…", self.choose_folder))
         row.addWidget(button("Custom name…", self.browse))
         form.addRow("Output path", row)
+        for i in range(form.rowCount()):
+            form.itemAt(i, QFormLayout.LabelRole).widget().setMinimumHeight(30)
         layout.addLayout(form)
+        group("Options")
+        options = QHBoxLayout()
+        options.setSpacing(20)
         self.skip = QCheckBox("Leave out muted tracks")
-        layout.addWidget(self.skip)
+        options.addWidget(self.skip)
         self.drift_fix = QCheckBox("Correct clock drift")
         self.drift_fix.setChecked(True)
         self.drift_fix.setToolTip("AAF exports use the recorded speed.")
-        layout.addWidget(self.drift_fix)
+        options.addWidget(self.drift_fix)
         self.rough = QCheckBox("Also export auto rough cut")
-        layout.addWidget(self.rough)
+        options.addWidget(self.rough)
+        options.addStretch()
+        layout.addLayout(options)
+        group("Tracks", "Double-click a name to rename it")
         self.preview = QTableWidget(0, 3)
         self.preview.setHorizontalHeaderLabels(("Track name", "Kind", "Clips"))
         self.preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.preview.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.preview.verticalHeader().hide()
-        self.preview.setAlternatingRowColors(True)
+        self.preview.setShowGrid(False)
         self.preview.setSelectionBehavior(QAbstractItemView.SelectRows)
         layout.addWidget(self.preview)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -1239,7 +1327,7 @@ class SyncoApp(QMainWindow):
         self.splitter.addWidget(self.top)
         self.make_table()
         self.make_viewer()
-        self.top.setSizes([780, 500])
+        self.top.setSizes([844, 436])
         self.make_timeline()
         self.splitter.setSizes([448, 276])
         self.make_status()
@@ -1258,6 +1346,7 @@ class SyncoApp(QMainWindow):
             if state := self.settings.value("splitter"):
                 self.splitter.restoreState(state)
         self.refresh()
+        self.setFocus()
         self.loading = False
         self.update_title()
         self.autosave_timer = QTimer(self, interval=120000)
@@ -1585,15 +1674,15 @@ class SyncoApp(QMainWindow):
         toolbar.setFloatable(False)
         self.addToolBar(toolbar)
         mark = QLabel()
-        mark.setPixmap(make_logo(32))
+        mark.setPixmap(make_logo(28))
         toolbar.addWidget(mark)
         brand = QLabel("Synco")
         brand.setObjectName("wordmark")
         toolbar.addWidget(brand)
         toolbar.addSeparator()
 
-        def action(title, glyph, slot, shortcut="", primary=False):
-            widget = button(title, slot, glyph, primary)
+        def action(title, glyph, slot, shortcut="", name=""):
+            widget = button(title, slot, glyph, name)
             widget.setToolTip(f"{title} ({shortcut})" if shortcut else title)
             if shortcut:
                 QShortcut(QKeySequence(shortcut), self, activated=widget.click)
@@ -1602,9 +1691,6 @@ class SyncoApp(QMainWindow):
 
         self.add_files_button = action("Add Files", "files", self.add_files, "Ctrl+I")
         self.add_folder_button = action("Add Folder", "folder", self.add_folder, "Ctrl+Shift+O")
-        self.remove_button = action("Remove", "remove", self.remove_selected)
-        self.remove_button.setToolTip("Remove selected clips (Del)")
-        self.clear_button = action("Clear", "clear", self.clear)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         toolbar.addWidget(spacer)
@@ -1617,16 +1703,16 @@ class SyncoApp(QMainWindow):
         self.sequence.setAccessibleName("Sequence name")
         self.sequence.setToolTip("Sequence name")
         toolbar.addWidget(self.sequence)
-        fps_label = QLabel(" FPS")
+        fps_label = QLabel("  FPS")
         fps_label.setObjectName("secondary")
         toolbar.addWidget(fps_label)
         self.fps = RateBox()
         self.fps.setAccessibleName("Sequence frame rate")
         self.fps.addItems(("Auto", *FPS_CHOICES))
-        self.fps.setFixedWidth(144)
+        self.fps.setFixedWidth(136)
         toolbar.addWidget(self.fps)
         toolbar.addSeparator()
-        self.sync_button = action("Sync", "sync", self.sync, "Ctrl+Enter", True)
+        self.sync_button = action("Sync", "sync", self.sync, "Ctrl+Enter", "primary")
         self.export_button = action("Export…", "export", self.export)
         self.export_button.setToolTip("Export (Ctrl+E)")
         for shortcut in ("Return", "Enter", "Ctrl+Return"):
@@ -1638,15 +1724,21 @@ class SyncoApp(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        header, tools = section("Media pool", "media")
+        header, tools = section("Media pool")
         self.search = QLineEdit()
         self.search.setAcceptDrops(False)
         self.search.setAccessibleName("Search media")
         self.search.setPlaceholderText("Search name or device")
         self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(220)
+        self.search.setFixedWidth(200)
         self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
         tools.addWidget(self.search)
+        self.remove_button = button("Remove", self.remove_selected, "remove", "ghost")
+        self.remove_button.setToolTip("Remove selected clips (Del)")
+        self.clear_button = button("Clear", self.clear, "clear", "ghost")
+        self.clear_button.setToolTip("Clear")
+        tools.addWidget(self.remove_button)
+        tools.addWidget(self.clear_button)
         layout.addWidget(header)
         self.table = QTableView()
         self.model, self.proxy = ClipModel(), ClipProxy()
@@ -1654,22 +1746,24 @@ class SyncoApp(QMainWindow):
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(-1, Qt.AscendingOrder)
+        self.table.setFont(QApplication.font())  # Windows gives tables their own font, without tabular figures.
         self.table.setShowGrid(False)
-        self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(27)
+        self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.verticalHeader().setMinimumSectionSize(22)
         self.table.setIconSize(QSize(16, 16))
         head = self.table.horizontalHeader()
         head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         head.setMinimumSectionSize(44)
-        for i, width in enumerate((185, 98, 64, 80, 110, 94, 58, 180)):
-            self.table.setColumnWidth(i, width)
-        head.setSectionResizeMode(7, QHeaderView.Stretch)
+        for visual, (column, width) in enumerate(((0, 184), (7, 132), (5, 84), (1, 84), (4, 98), (3, 72),
+                                                  (2, 62), (6, 54), (8, 56))):
+            head.moveSection(head.visualIndex(column), visual)
+            self.table.setColumnWidth(column, width)
+        head.setStretchLastSection(True)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.table_menu)
         self.table.selectionModel().selectionChanged.connect(self.selection_changed)
@@ -1691,7 +1785,7 @@ class SyncoApp(QMainWindow):
         box.addWidget(rule, 0, Qt.AlignCenter)
         actions = QHBoxLayout()
         actions.addStretch()
-        self.card_folder = button("Add Folder", self.add_folder, "folder", True)
+        self.card_folder = button("Add Folder", self.add_folder, "folder", "primary")
         self.card_files = button("Add Files", self.add_files, "files")
         actions.addWidget(self.card_folder)
         actions.addWidget(self.card_files)
@@ -1707,14 +1801,17 @@ class SyncoApp(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        header, tools = section("Viewer", "video")
+        header, tools = section("Viewer")
         self.extra_cameras = QLabel()
         tools.addWidget(self.extra_cameras)
-        self.single = button("Single", lambda: self.set_mode(False))
-        self.multi = button("Multicam", lambda: self.set_mode(True))
+        self.single = button("Single", lambda: self.set_mode(False), name="segmentLeft")
+        self.multi = button("Multicam", lambda: self.set_mode(True), name="segmentRight")
+        modes = QHBoxLayout()
+        modes.setSpacing(0)
         for widget in (self.single, self.multi):
             widget.setCheckable(True)
-            tools.addWidget(widget)
+            modes.addWidget(widget)
+        tools.addLayout(modes)
         self.single.setChecked(True)
         layout.addWidget(header)
         self.viewer = CameraGrid()
@@ -1883,7 +1980,7 @@ class SyncoApp(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        header, tools = section("Timeline", "timeline")
+        header, tools = section("Timeline")
         self.timeline = Timeline()
         self.timeline.moveRequested.connect(self.move_clip)
         for key, step in (("Left", -1), ("Right", 1)):
@@ -1896,7 +1993,7 @@ class SyncoApp(QMainWindow):
         self.timeline.scrubStarted.connect(self.scrub_start)
         self.timeline.scrubFinished.connect(self.scrub_finish)
         QShortcut(QKeySequence("F2"), self, activated=self.edit_track)
-        tools.insertSpacing(2, 12)
+        tools.insertSpacing(1, 12)
         self.transport = QWidget()
         controls = QHBoxLayout(self.transport)
         controls.setContentsMargins(0, 0, 0, 0)
@@ -1906,7 +2003,7 @@ class SyncoApp(QMainWindow):
                                      ("stop", "Stop", self.stop),
                                      ("end", "Go to end (End)", lambda: self.seek(self.end_frame / self.rate)),
                                      (None, "Loop playback", lambda: None)):
-            control = button("" if glyph else "Loop", callback, glyph)
+            control = button("" if glyph else "Loop", callback, glyph, "ghost")
             control.setToolTip(tip)
             control.setAccessibleName(tip)
             controls.addWidget(control)
@@ -1915,13 +2012,10 @@ class SyncoApp(QMainWindow):
             if not glyph:
                 self.loop = control
                 control.setCheckable(True)
-        self.clock = QLabel()
-        clock_font = QFont("Consolas", 10)
-        clock_font.setStyleHint(QFont.Monospace)
-        self.clock.setFont(clock_font)
+        self.clock = QLabel(objectName="clock")
         controls.addSpacing(8)
         controls.addWidget(self.clock)
-        tools.insertWidget(3, self.transport)
+        tools.insertWidget(2, self.transport)
         for key, action in (("Space", self.toggle_play), ("Home", lambda: self.seek(0)),
                             ("End", lambda: self.seek(self.end_frame / self.rate)),
                             ("K", self.pause), ("L", self.play)):
@@ -1938,7 +2032,7 @@ class SyncoApp(QMainWindow):
         self.slider.setFixedWidth(108)
         self.slider.setAccessibleName("Timeline zoom")
         tools.addWidget(self.slider)
-        tools.addWidget(button("Fit", self.timeline.fit))
+        tools.addWidget(button("Fit", self.timeline.fit, name="ghost"))
         self.slider.valueChanged.connect(self.timeline.set_zoom)
         self.timeline.zoomChanged.connect(self.slider.setValue)
         self.timeline.picked.connect(self.select_key)
@@ -1950,6 +2044,7 @@ class SyncoApp(QMainWindow):
     def make_status(self):
         bar = self.statusBar()
         bar.setSizeGripEnabled(False)
+        bar.setContentsMargins(12, 2, 12, 2)
         self.status = QLabel(IDLE_HINT)
         self.status.setWordWrap(True)
         bar.addWidget(self.status, 1)
@@ -1965,13 +2060,8 @@ class SyncoApp(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "sequence"):
-            compact = self.width() < 1100
-            self.sequence_label_action.setVisible(not compact)
-            for btn, label in ((self.remove_button, "Remove"), (self.clear_button, "Clear")):
-                btn.setText("" if compact else label)
-                btn.setAccessibleName(label)
-            self.sequence.setFixedWidth(100 if self.width() < 1150 else 144)
+        if hasattr(self, "sequence_label_action"):
+            self.sequence_label_action.setVisible(self.width() >= 1100)
         if hasattr(self, "drop_border"):
             self.drop_border.setGeometry(self.rect())
 
@@ -2070,8 +2160,12 @@ class SyncoApp(QMainWindow):
         synced = sum(r["start"] is not None and (r.get("placement") != "timestamp" or r.get("reference") or r.get("confidence") is not None) for r in self.results or ())
         groups = len({r["component"] for r in self.results or () if r.get("component") is not None})
         n = len(self.clips)
-        self.counts.setText(f"{n} clip{'s' if n != 1 else ''}  |  {synced} synced  |  "
-                            f"{groups} group{'s' if groups != 1 else ''}")
+        weak = sum(row.values[5].startswith("weak") for row in self.model.rows)
+        failed = sum(row.color == RED for row in self.model.rows)
+        self.counts.setText("   ·   ".join(filter(None, (
+            f"{n} clip{'s' if n != 1 else ''}", f"{synced} synced" + (f" ({weak} weak)" if weak else ""),
+            f"{failed} need{'s' if failed == 1 else ''} attention" if failed else "",
+            f"{groups} group{'s' if groups != 1 else ''}"))))
         self.update_controls()
 
     def startup_updates(self):
@@ -2250,6 +2344,10 @@ class SyncoApp(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Preferences")
         layout = QFormLayout(dialog)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setHorizontalSpacing(20)
+        layout.setVerticalSpacing(10)
+        layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         options = synco_cache.preferences(self.settings)
         folder = QLineEdit(str(synco_cache.directory(options["cache_dir"])))
         folder.setMinimumWidth(320)
@@ -2317,6 +2415,7 @@ class SyncoApp(QMainWindow):
         layout.addRow(updates)
         layout.addRow(previews)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)

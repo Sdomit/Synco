@@ -17,7 +17,7 @@ import numpy as np
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QFontInfo, QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton
 
@@ -681,6 +681,8 @@ def test_gui_timeline():
         QApplication.processEvents()
         assert window.sync_button.isVisible() and window.export_button.isVisible()
         assert all(widget.fontMetrics().inFont("S") for widget in (window.table, window.status))
+        assert QFontInfo(window.table.font()).family() == "Inter"
+        assert window.table.columnWidth(7) >= 120 and window.table.horizontalHeader().visualIndex(7) == 1
         window.select_key(keys[-1])
         assert timeline.verticalScrollBar().value() > 0
         for size in (16, 24, 32, 48, 64, 256):

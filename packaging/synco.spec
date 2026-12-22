@@ -21,7 +21,7 @@ data = [(str(root / "LICENSE"), "."), (str(root / "THIRD_PARTY_NOTICES.txt"), ".
         (str(root / "resolve/synco_utility.py"), "resolve"),
         (str(root / "resolve/README.md"), "resolve")]
 data += collect_data_files("opentimelineio")
-data += [(str(root / "plugins"), "plugins"),
+data += [(str(root / "assets"), "assets"), (str(root / "plugins"), "plugins"),
          (str(root / "build/editor-plugins/Synco.zxp"), "plugins/premiere")]
 for filename in ("LICENSE", "README.txt"):
     upstream = Path(ffdir).parent / filename
