@@ -689,6 +689,16 @@ def test_gui_timeline():
             assert QSize(size, size) in QApplication.windowIcon().availableSizes()
 
 
+def test_batch_dialog():
+    opened = []
+    with gui() as window, tempfile.TemporaryDirectory() as temp, \
+            patch.object(QFileDialog, "getExistingDirectory", return_value=temp), \
+            patch.object(QDialog, "exec", lambda dialog: opened.append(
+                [b.objectName() for b in dialog.findChildren(QPushButton) if b.text() == "Run batch"])):
+        window.batch()
+    assert opened == [["primary"]]
+
+
 def test_player_export():
     for fps, frame, expected in ((25, 25 * 3661 + 13, "01:01:01:13"),
                                  (29.97, 1798, "00:00:59:28"), (29.97, 1800, "00:01:00:00")):
@@ -1590,6 +1600,7 @@ def main():
     test_gui_groups()
     test_gui_feedback()
     test_gui_timeline()
+    test_batch_dialog()
     test_player_export()
     test_gui_drop_keys()
     test_project_edits()

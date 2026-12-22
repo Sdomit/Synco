@@ -2829,7 +2829,7 @@ class SyncoApp(QMainWindow):
             def done(states):
                 self.status.setText("Batch finished with failed jobs" if "Failed" in states.values() else "Batch finished")
             self.start_worker("Processing batch…", work, done, True)
-        launch = button("Run batch", start, primary=True)
+        launch = button("Run batch", start, name="primary")
         layout.addWidget(launch)
         layout.addWidget(button("Cancel", self.cancel_event.set))
         self.signals.job.connect(update)
