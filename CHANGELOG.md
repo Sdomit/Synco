@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the interface with the bundled Inter typeface, a deeper dark palette, clearer button hierarchy, a joined Single/Multicam switch and grouped export options.
+- Timeline clips show the name above the waveform. The selection outline and playhead are white so they stay visible on every clip colour.
+- The media pool shows Status and Confidence beside the clip name, with a different shape for each status. Remove and Clear moved to the media pool header.
+- The status bar counts weak matches and clips that need attention.
+
 ## [0.1.2] - 2026-11-19
 
 - Added author information, About dialog links and Ko-fi support link

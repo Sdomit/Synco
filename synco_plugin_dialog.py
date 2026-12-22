@@ -18,13 +18,19 @@ class PluginDialog(QDialog):
         self.busy = False
         self.rows = {}
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
         note = QLabel("Restart the editor after changes. Resolve Free uses the Utility script. "
                       "The Workflow Integrations panel requires Studio. Windows may request "
                       "administrator approval for its ProgramData folder.")
         note.setWordWrap(True)
+        note.setObjectName("secondary")
         layout.addWidget(note)
         self.editors = plugins.detect()
         grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(0, 1)
         layout.addLayout(grid)
         for row, (key, name) in enumerate(plugins.LABELS.items()):
             version = self.editors[key]
