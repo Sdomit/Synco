@@ -33,7 +33,7 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-For Windows 10 or 11 x64, the recommended download is **Synco-0.1.3-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
+For Windows 10 (version 1809 or later) or 11 x64, the recommended download is **Synco-0.1.3-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
 
 The installer is unsigned. If SmartScreen shows **Windows protected your PC** when opening the installer from the official release, choose **More info** → **Run anyway**.
 
@@ -124,7 +124,7 @@ Retain camera scratch audio and the recorder's original WAV files, including Bro
 
 ## Known limitations
 
-- The packaged build targets Windows 10 and 11 x64.
+- The packaged build targets Windows 10 (version 1809 or later) and 11 x64.
 - Video preview depends on Qt Multimedia codec support. ProRes and Blackmagic RAW (BRAW) preview remain unverified.
 - Automated tests inspect generated timelines. Imports into Premiere Pro, DaVinci Resolve, Final Cut Pro and Avid Media Composer still need hands-on verification, including Premiere Pro's handling of XML Time Remap. The Resolve utility is tested with a mock API.
 - The X-10 mono routing question remains open. Premiere Pro may pan a mono xmeml track with `outputchannelindex=1` hard left.

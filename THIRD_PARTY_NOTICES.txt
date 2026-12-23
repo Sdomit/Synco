@@ -14,7 +14,6 @@ in the application folder. Source and licensing: https://www.qt.io/licensing/ope
 NumPy uses the BSD 3-Clause license. https://numpy.org/doc/stable/license.html
 OpenTimelineIO uses the Apache License 2.0. https://github.com/AcademySoftwareFoundation/OpenTimelineIO
 pyaaf2 uses the MIT license. https://github.com/markreidvfx/pyaaf2
-The Inter typeface uses the SIL Open Font License 1.1 (assets/fonts/OFL.txt). https://github.com/rsms/inter
 
 The Resolve Studio panel runs in the Electron runtime provided by DaVinci Resolve.
 Electron is MIT licensed. https://github.com/electron/electron/blob/main/LICENSE

@@ -680,8 +680,16 @@ def test_gui_timeline():
         window.splitter.setSizes([420, 130])
         QApplication.processEvents()
         assert window.sync_button.isVisible() and window.export_button.isVisible()
+        bar = window.statusBar().height()
+        window.status.setText("Decoding A001_Arrival.mov (17 of 24)  ·  Elapsed 1s  ·  ETA 18s")
+        QApplication.processEvents()
+        assert window.statusBar().height() == bar
+        window.status.setText("word " * 120)
+        for _ in range(3):
+            QApplication.processEvents()
+        assert window.statusBar().height() > bar
         assert all(widget.fontMetrics().inFont("S") for widget in (window.table, window.status))
-        assert QFontInfo(window.table.font()).family() == "Inter"
+        assert QFontInfo(window.table.font()).family().startswith("Segoe UI")
         assert window.table.columnWidth(7) >= 120 and window.table.horizontalHeader().visualIndex(7) == 1
         window.select_key(keys[-1])
         assert timeline.verticalScrollBar().value() > 0

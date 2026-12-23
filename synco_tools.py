@@ -716,6 +716,10 @@ def run_jobs(in_dir, out_dir, formats=("xml",), *, watch=False, stable_seconds=3
 
 
 def main():
+    # A redirected console uses the Windows code page, which cannot print every folder name.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     if sys.argv[1:2] == ["plugins"]:
         from synco_plugins import LABELS, apply, manage_plugins, status
         parser = argparse.ArgumentParser(prog="synco-cli plugins")

@@ -29,6 +29,8 @@ DisableDirPage=no
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
+; Qt 6 needs Windows 10 1809 or later.
+MinVersion=10.0.17763
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\LICENSE
 SetupIconFile=..\build\synco\Synco.ico

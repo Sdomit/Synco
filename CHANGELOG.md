@@ -4,14 +4,20 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-## [0.1.3] - 2026-12-22
+## [0.1.3] - 2026-12-23
 
 ### Changed
 
-- Refreshed the interface with the bundled Inter typeface, a deeper dark palette, clearer button hierarchy, a joined Single/Multicam switch and grouped export options.
+- Refreshed the interface with Segoe UI Variable text (Segoe UI on Windows 10), a deeper dark palette, clearer button hierarchy, a joined Single/Multicam switch and grouped export options.
 - Timeline clips show the name above the waveform. The selection outline and playhead are white so they stay visible on every clip colour.
 - The media pool shows Status and Confidence beside the clip name, with a different shape for each status. Remove and Clear moved to the media pool header.
 - The status bar counts weak matches and clips that need attention.
+
+### Fixed
+
+- The status bar no longer changes height while progress text updates, which made the window jump and stutter during a sync.
+- `synco-cli` no longer exits with an error after a successful export when the output folder has characters outside the Windows code page.
+- Setup now stops with a clear message on Windows versions older than Windows 10 1809, where Synco cannot start.
 
 ## [0.1.2] - 2026-11-19
 

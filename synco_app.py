@@ -48,7 +48,7 @@ CLIP = {BLUE: ("#2f5fb8", "#b7ceff", "#ffffff"), AMBER: ("#e39a12", "#5c3700", "
         NAVY: ("#24386c", "#8ba3dd", "#ffffff"), RED: (RED, RED, "#2a0808"),
         GRAY: ("#3a3d47", "#9a9eab", "#ffffff")}
 QSS = """
-QWidget { color: %(text)s; font-family: Inter, "Segoe UI"; }
+QWidget { color: %(text)s; font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"; }
 QMainWindow, QAbstractScrollArea, QStatusBar { background: %(bg)s; }
 QToolBar, QFrame#panel, QFrame#section, QMessageBox, QMenuBar, QStatusBar { background: %(panel)s; }
 QToolBar { border: 0; border-bottom: 1px solid %(border)s; spacing: 6px; padding: 8px 12px; }
@@ -304,13 +304,11 @@ def icon(name, color=MUTED, width=20):
 def configure(app):
     app.setStyle("Fusion")
     if os.name == "nt" and app.platformName() == "offscreen" and "Segoe UI" not in QFontDatabase.families():
-        for face in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
+        for face in ("SegUIVar.ttf", "segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
             QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"], "Fonts", face)))
-    for face in ("Regular", "Medium", "SemiBold"):
-        QFontDatabase.addApplicationFont(str(ASSETS / "fonts" / f"Inter-{face}.ttf"))
     QDir.setSearchPaths("ui", [str(ASSETS)])
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
-    font = QFont(["Inter", "Segoe UI"])
+    font = QFont(["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"])
     font.setPointSizeF(9)
     font.setFeature(QFont.Tag("tnum"), 1)
     app.setFont(font)
@@ -1016,6 +1014,22 @@ def section(title):
     layout.addWidget(name)
     layout.addStretch()
     return frame, layout
+
+
+class StatusLabel(QLabel):
+    # A wrapping QLabel hints two or three lines for long text that fits on one, so the status bar changed height during a sync.
+    def sizeHint(self):
+        width = self.width() if self.isVisible() else 10000
+        return QSize(0, self.fontMetrics().boundingRect(0, 0, width, 10000, Qt.TextWordWrap, self.text()).height())
+
+    minimumSizeHint = sizeHint
+
+    def hasHeightForWidth(self):
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.updateGeometry()
 
 
 class WorkerSignals(QObject):
@@ -2051,7 +2065,7 @@ class SyncoApp(QMainWindow):
         bar = self.statusBar()
         bar.setSizeGripEnabled(False)
         bar.setContentsMargins(12, 2, 12, 2)
-        self.status = QLabel(IDLE_HINT)
+        self.status = StatusLabel(IDLE_HINT)
         self.status.setWordWrap(True)
         bar.addWidget(self.status, 1)
         self.progress = QProgressBar()

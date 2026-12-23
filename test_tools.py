@@ -213,6 +213,13 @@ def test_cli(root, job):
         assert (out / f"client_report_edit-a_{version}.html").is_file()
 
 
+def test_cli_output_encoding(root, job):
+    out = root / "sortie \u65e5\u672c"
+    proc = subprocess.run([sys.executable, core.__file__, job, "--out", out, "--format", "xml"],
+                          capture_output=True, env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"})
+    assert proc.returncode == 0 and list(out.glob("*.xml")), proc.stderr
+
+
 def test_batch_cli(root, archived):
     inbox = root / "intake"
     job = inbox / "Repeat shoot"
@@ -327,6 +334,7 @@ if __name__ == "__main__":
         test_ui(root, results)
         archived = test_jobs(root, results)
         test_cli(root, archived)
+        test_cli_output_encoding(root, archived)
         test_batch_cli(root, archived)
     print(f"Runtime {time.perf_counter()-start:.2f} s")
     print("ALL OK")
