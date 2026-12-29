@@ -4,6 +4,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-29
+
+### Added
+
+- Every sync writes a detailed log to `%LOCALAPPDATA%\Synco\logs` (newest 20 kept) with the files, their audio tracks, failed ffmpeg commands, match scores and tracebacks.
+- Failed clips show a short plain-language reason and a hint. The app opens a details window with the full log, **Open log folder** and **Copy details**, and adds **Help > Open logs folder**. The command line, HTML report and editor panels show the reason and the log path.
+- Quick match for camera clips longer than 6 minutes: Synco matches three 45-second pieces first and keeps the result only when at least two pieces agree with full confidence. Otherwise it falls back to the whole clip. Turn it off in Preferences or with `--no-quick-match`.
+
+### Fixed
+
+- Clips from iPhone 16 and 17 Pro models failed with "Error opening output files: Invalid argument". Synco now skips the spatial audio (APAC) track that ffmpeg cannot decode and uses the stereo track.
+
 ## [0.1.3] - 2026-12-23
 
 ### Changed

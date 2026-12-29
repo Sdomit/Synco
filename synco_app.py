@@ -409,6 +409,8 @@ class ClipModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return row.values[col]
         if role == Qt.ToolTipRole:
+            if reason := synco_core.failure_line(row.result):
+                return row.info["path"] + "\n" + reason
             return row.info["path"] if col == 0 else row.values[col]
         if role == Qt.ForegroundRole:
             return QColor(row.color if row.color in (RED, AMBER) else TEXT if col in (0, 7) else "#bcc0ca")
@@ -1428,6 +1430,7 @@ class SyncoApp(QMainWindow):
         help_menu = bar.addMenu("&Help")
         action(help_menu, "Check for updates now", lambda: self.check_updates(manual=True))
         action(help_menu, "About Synco", lambda: AboutDialog(self).exec())
+        action(help_menu, "Open logs folder", self.open_logs_folder)
         action(help_menu, "Report an issue...", lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
         action(help_menu, "Support Synco on Ko-fi...", lambda: QDesktopServices.openUrl(QUrl(SUPPORT_URL)))
         action(help_menu, "Keyboard shortcuts", lambda: QMessageBox.information(
@@ -2416,6 +2419,9 @@ class SyncoApp(QMainWindow):
         folder.editingFinished.connect(refresh_size)
         refresh_size()
         prefs = tools.preferences(self.settings)
+        quick = QCheckBox("Quick match for long clips")
+        quick.setChecked(prefs["quick_match"])
+        layout.addRow(quick)
         naming = QCheckBox("Use versioned export names")
         naming.setChecked(prefs["versioned"])
         layout.addRow(naming)
@@ -2451,6 +2457,7 @@ class SyncoApp(QMainWindow):
             if not folder.isReadOnly():
                 self.settings.setValue("cacheFolder", str(selected()))
             self.settings.setValue("cacheGB", limit.value())
+            self.settings.setValue("quickMatch", quick.isChecked())
             self.settings.setValue("versionedNames", naming.isChecked())
             self.settings.setValue("minShot", minimum.value())
             self.settings.setValue("maxShot", maximum.value())
@@ -2537,7 +2544,7 @@ class SyncoApp(QMainWindow):
             except Cancelled:
                 self.signals.finished.emit(None, "")
             except Exception as exc:
-                self.signals.finished.emit(None, str(exc) or type(exc).__name__)
+                self.signals.finished.emit(exc, str(exc) or type(exc).__name__)
             else:
                 self.signals.finished.emit(result, "")
 
@@ -2588,6 +2595,10 @@ class SyncoApp(QMainWindow):
             if self.cancel_event.is_set():
                 self.status.setText("Sync cancelled" if self.on_success == self.sync_finished else
                                     "Import cancelled" if self.on_success == self.media_added else "Export cancelled")
+            elif error and self.on_success == self.sync_finished:
+                self.status.setText("Sync failed.")
+                self.show_sync_errors(" ".join(synco_core.friendly_error(result or error, {})),
+                                      getattr(result, "log_path", None), error)
             elif error:
                 raise RuntimeError(error)
             else:
@@ -2699,11 +2710,34 @@ class SyncoApp(QMainWindow):
     def sync(self):
         groups = {info["path"]: info["group"] for info in sorted(self.clips.values(), key=synco_core.record_order)}
         options = synco_cache.preferences(self.settings)
+        options["quick_match"] = self.settings.value("quickMatch", True, type=bool)
         options["place_unmatched"] = self.place_unmatched.isChecked()
         options["detailed_progress"] = True
         self.start_worker("Syncing clips…", lambda: synco_core.sync(groups, progress=self.report_progress,
                                                                     groups=groups, **options),
                           self.sync_finished, cancellable=True)
+
+    def open_logs_folder(self, path=None):
+        folder = Path(path).parent if path else synco_core.logs_directory()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def show_sync_errors(self, summary, log_path, raw=""):
+        details = raw
+        if log_path:
+            try:
+                details = Path(log_path).read_text(encoding="utf-8")
+            except OSError as exc:
+                details += f"\n{log_path}\n{exc}"
+        box = QMessageBox(QMessageBox.Warning, "Sync details", summary, QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.setDetailedText(details)
+        open_folder = box.addButton("Open log folder", QMessageBox.ActionRole)
+        copy = box.addButton("Copy details", QMessageBox.ActionRole)
+        open_folder.clicked.connect(lambda: self.open_logs_folder(log_path))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(details))
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.open()
 
     def sync_finished(self, results):
         self.undo_stack.clear()
@@ -2739,6 +2773,10 @@ class SyncoApp(QMainWindow):
         if not count:
             status = NO_POSITION
         self.status.setText(status)
+        failed = [r for r in results if r.get("friendly")]
+        if failed:
+            summary = "\n".join(f"{Path(r['path']).name} - {r['friendly']} - {r['hint']}" for r in failed)
+            self.show_sync_errors(summary, failed[0].get("log_path"), "\n".join(r.get("error", "") for r in failed))
 
     def video_rates(self):
         return Counter(round(r["info"]["fps"], 3) for r in self.results or ()

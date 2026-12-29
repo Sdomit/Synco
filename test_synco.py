@@ -1320,7 +1320,9 @@ def test_analysis_cache():
             for a, b in zip(left, right, strict=True):
                 assert a.keys() == b.keys()
                 for key in a:
-                    if key == "envelope":
+                    if key == "log_path":
+                        assert Path(a[key]).is_file() and Path(b[key]).is_file()
+                    elif key == "envelope":
                         np.testing.assert_array_equal(a[key], b[key])
                     else:
                         assert a[key] == b[key], (key, a[key], b[key])
@@ -1583,6 +1585,96 @@ def test_worker_heartbeat():
         assert len(window.results) == 24 and all(r["start"] is not None for r in window.results)
 
 
+def test_iphone_audio():
+    stereo = dict(codec_type="audio", codec_name="aac", channels=2, channel_layout="stereo",
+                  index=1, start_time="0.125", sample_rate="48000", disposition={"default": 1})
+    spatial = dict(stereo, index=2, codec_name="apple_apac", channels=4, disposition={"default": 0})
+    video = dict(codec_type="video", index=0, start_time="0")
+    for tracks in ([stereo, spatial], [spatial, stereo]):
+        data = {"streams": [video, *tracks], "format": {"duration": "30"}}
+        with patch("synco_core._run", return_value=json.dumps(data)):
+            info = probe("camera.mov")
+        assert info["audio_streams"] == [2] and info["channels"] == 2 and info["has_audio"]
+        assert info["audio_starts"] == [.125] and info["channel_layout"] == ["stereo"]
+        assert info["sample_rate"] == 48000 and info["audio_ordinals"] == [tracks.index(stereo)]
+        assert info["skipped_audio"] == ["stream 2 apple_apac (spatial audio, not decodable)"]
+        assert [(t["codec"], t["default"]) for t in info["audio_tracks"]] == [
+            (s["codec_name"], s["disposition"]["default"]) for s in tracks]
+        assert synco_core._source_channel(info, 1) == (5 if tracks[0] == spatial else 1)
+
+    # A codec can pass ffprobe filtering and still fail when ffmpeg opens it.
+    tracks = [dict(stereo, index=0, codec_name="unknown"), stereo, spatial, dict(stereo, index=3),
+              dict(stereo, index=4, codec_name="none")]
+    with patch("synco_core._run", return_value=json.dumps({"streams": [video, *tracks], "format": {"duration": "1"}})):
+        info = probe("streams.mov")
+    assert info["audio_ordinals"] == [1, 3] and info["channels"] == 4
+    def decode(args):
+        mapping = args[args.index("-map") + 1]
+        if mapping != "0:a:3":
+            raise RuntimeError("decoder rejected " + mapping)
+        channels = 1 if "pan=mono" in args[args.index("-af") + 1] else 2
+        np.tile(np.array([1., -1., 0.], dtype="<f4"), channels * 400).tofile(args[-1])
+    with patch("synco_core._run", side_effect=decode):
+        assert len(load_audio("streams.mov", info=info)) > 0
+    assert info["audio_ordinals"] == [3] and info["channels"] == 2
+
+    directory = os.environ.get("SYNCO_IPHONE_DIR")
+    if directory:
+        paths = [Path(directory) / n for n in ("IMG_2651.MOV", "IMG_7880.MOV", "20261102_225546.mp4")]
+        if all(p.is_file() for p in paths):
+            results = sync(paths, cache=False, place_unmatched=False)
+            assert all(r["start"] is not None and r["placement"] == "audio" for r in results), [
+                (r["path"], r["start"], r.get("error")) for r in results]
+
+
+def test_friendly_errors():
+    f = synco_core.friendly_error
+    spatial = dict(has_audio=False, audio_tracks=[dict(codec="apple_apac")])
+    assert f(RuntimeError("No usable audio track"), spatial)[1].startswith("The file only has spatial audio")
+    assert f(ValueError("No audio signal in the 100-3500 Hz band"), {})[0].startswith("Audio too quiet")
+    assert f(RuntimeError("no match"), {})[0].startswith("No match found")
+    assert f(FileNotFoundError("x"), {})[0] == "File is locked or unreadable."
+    assert f(KeyError("x"), {})[0] == "Unexpected error."
+
+
+def test_quick_match():
+    rng = np.random.default_rng(9001)
+    signal = rng.normal(0, .1, 540 * SR).astype(np.float32)
+    offset = 19.25
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        ref, cam = root / "recorder.wav", root / "camera.mov"
+        wav(ref, signal, SR)
+        start = round(offset * SR)
+        source = signal[start:start + 490 * SR]
+        def camera(samples):
+            wav(root / "source.wav", samples, SR)
+            subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1",
+                            "-i", root / "source.wav", "-shortest", "-c:v", "mpeg4", "-c:a", "copy", cam], check=True)
+
+        def match(quick):
+            with patch.dict(os.environ, SYNCO_CACHE_DIR=str(root / "cache")):
+                ref_result, result = sync([ref, cam], place_unmatched=False, quick_match=quick)
+            assert ref_result["reference"] and result["confidence"]
+            return result
+        camera(clock_drift(source, 35))
+        fast = match(True)
+        cached = synco_cache.entry(root / "cache", cam, SR).with_suffix(".audio.npy")
+        assert not cached.exists()
+        full = match(False)
+        assert cached.is_file()
+        assert fast["quick"] and not full["quick"]
+        assert abs(fast["start"] - full["start"]) <= .001 and abs(fast["start"] - offset) <= .001
+        assert abs(fast["drift_ppm"] - 35) < 3
+        silent = source.copy()
+        for lo, hi in synco_core._probe_chunks(490, SR):
+            silent[lo:hi] = 0
+        camera(silent)
+        fallback = match(True)
+        assert fallback["quick_fallback"] and not fallback["quick"] and abs(fallback["start"] - offset) <= .001
+        assert "falling back" in Path(fallback["log_path"]).read_text(encoding="utf-8")
+
+
 def test_mobile_devices():
     root = Path(os.environ.get("SYNCO_SAMPLE_DIR", ""))
     if not os.environ.get("SYNCO_SAMPLE_DIR") or not root.is_dir():
@@ -1603,6 +1695,9 @@ def main():
     test_devices_and_time()
     test_worker_heartbeat()
     test_mobile_devices()
+    test_iphone_audio()
+    test_quick_match()
+    test_friendly_errors()
     print(f"Device and progress tests {time.perf_counter() - began:.2f} s")
     test_offsets()
     test_media()

@@ -23,7 +23,7 @@ if os.name == "nt":
     _basic_info.restype = wintypes.BOOL
 
 
-CACHE_VERSION = "2-device-metadata"
+CACHE_VERSION = "3-filtered-audio"
 DEFAULT_LIMIT = 20_000_000_000
 _FILES = re.compile(r"([0-9a-f]{40})\.(?:json|audio\.npy|envelope\.npy|[\w-]+\.tmp)\Z")
 

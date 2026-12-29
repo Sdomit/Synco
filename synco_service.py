@@ -129,6 +129,8 @@ class Job:
         return report
 
     def run(self, body, grouping, output):
+        log_path = None
+        friendly = ""
         try:
             with self.lock:
                 if self.cancel.is_set():
@@ -141,7 +143,8 @@ class Job:
             infos, failures = tools.read_media(paths, progress=self.stage(0, 99 if grouping else 12))
             if len(paths) < len(body["paths"]):
                 failures.append(f"Skipped {len(body['paths']) - len(paths)} unsupported items.")
-            infos = [info for info in infos if not info.get("error")]
+            if grouping:
+                infos = [info for info in infos if not info.get("error")]
             if not infos:
                 raise ValueError("No readable media. Relink offline files and read the source again.")
             hints = {Path(p): label for p, label in body.get("hints", {}).items()}
@@ -154,9 +157,12 @@ class Job:
             else:
                 groups.update({Path(p): g for p, g in body.get("groups", {}).items() if Path(p) in groups})
                 results = core.sync(groups, groups=groups, metadata=infos, detailed_progress=True,
-                                    progress=self.stage(12, 82), **synco_cache.preferences())
+                                    progress=self.stage(12, 82), quick_match=tools.preferences()["quick_match"],
+                                    **synco_cache.preferences())
+                log_path = results[0]["log_path"]
+                friendly = "\n".join(f"{Path(r['path']).name} - {core.failure_line(r)}" for r in results if r.get("friendly"))
                 clips = [dict(path=str(r["path"]), status=clip_status(r), start=r["start"],
-                              confidence=r.get("confidence")) for r in results]
+                              confidence=r.get("confidence"), friendly=core.failure_line(r)) for r in results]
                 placed = sum(c["start"] is not None for c in clips)
                 if not placed:
                     summary = "No clips could be placed. " + " ".join(failures)
@@ -178,13 +184,23 @@ class Job:
                                       if t["kind"] == kind] for kind in ("video", "audio")}
                 result = dict(track_names=track_names, timeline_path=paths[0], files=paths,
                               summary=f"Placed {placed} of {len(clips)} clips.", clips=clips)
+            if log_path:
+                result.update(log_path=log_path, friendly=friendly)
             with self.lock:
                 if self.cancel.is_set():
                     raise InterruptedError("Cancelled")
                 self.data.update(state="complete", done=100, message="Complete", eta=0, result=result)
         except Exception as exc:
             shutil.rmtree(output, ignore_errors=True)
-            self.update(state="cancelled" if self.cancel.is_set() else "error", message=str(exc), eta=None)
+            if self.cancel.is_set():
+                self.update(state="cancelled", message=str(exc), eta=None)
+                return
+            log_path = getattr(exc, "log_path", None) or log_path
+            if not log_path:
+                with core._run_log() as (log, log_path):
+                    log.exception("Service job failed")
+            message = friendly or (" ".join(core.friendly_error(exc, {})) if getattr(exc, "log_path", None) else str(exc))
+            self.update(state="error", friendly=message, message=message, error=str(exc), log_path=log_path, eta=None)
 
 
 def clip_status(result):

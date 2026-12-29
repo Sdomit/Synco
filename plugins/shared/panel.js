@@ -68,7 +68,12 @@ async function run(kind) {
             const job = await host.job(active);
             ui("progress").value = job.done;
             ui("status").textContent = job.message + (job.eta > 0 ? " · " + job.eta + " s remaining" : "");
-            if (job.state === "error" || job.state === "cancelled") break;
+            if (job.state === "error") {
+                ui("status").textContent = [job.friendly || job.message, job.log_path && "Details: " + job.log_path]
+                    .filter(Boolean).join("\n");
+                break;
+            }
+            if (job.state === "cancelled") break;
             if (job.state === "complete") {
                 if (kind === "groups") {
                     groups = job.result.groups;
@@ -80,6 +85,9 @@ async function run(kind) {
                     ui("status").textContent = "Importing timeline…";
                     try {
                         ui("status").textContent = await host.openTimeline(context, active, ui("duplicate").checked);
+                        if (job.result.friendly) {
+                            ui("status").textContent += "\n" + job.result.friendly + "\nDetails: " + job.result.log_path;
+                        }
                         returnTo = context;
                         ui("back").hidden = !host.restore || !context.original;
                     }

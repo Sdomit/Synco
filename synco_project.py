@@ -5,11 +5,12 @@ import os
 import tempfile
 from datetime import datetime
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
 
-from synco_core import _utc, recording_time
+from synco_core import _utc, probe, recording_time
 
 
 def pack(clips, results, directory, progress=None):
@@ -78,8 +79,17 @@ def unpack(entries, directory, locate, progress=None):
         if "record_start" not in info:
             info["record_start"], info["record_source"] = recording_time(info)
         r = info.pop("result", None)
+        refreshed = {}
+        # Projects saved before stream ordinals were recorded may include APAC channels.
+        if "audio_ordinals" not in info and info.get("has_audio") and path.is_file():
+            with suppress(OSError, RuntimeError, ValueError):
+                latest = probe(path)
+                refreshed = {k: latest[k] for k in ("audio_ordinals", "audio_tracks", "audio_streams", "audio_starts",
+                                                     "skipped_audio", "channels", "channel_layout", "has_audio",
+                                                     "sample_rate", "audio_depth")}
+                info.update(refreshed)
         if r is not None:
-            r = dict(r, path=str(path), info=dict(r["info"]))
+            r = dict(r, path=str(path), info={**r["info"], **refreshed})
             for field in ("record_start", "record_source"):
                 r.setdefault(field, info.get(field))
                 r["info"].setdefault(field, r[field])

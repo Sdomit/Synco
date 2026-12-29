@@ -136,7 +136,7 @@ class Mixer:
                 if sample >= last:
                     continue
                 seek = (sample - first + trim) / SAMPLE_RATE + source - origin
-                jobs.append((sample, track_id, clip, max(0, seek), stream, channel, last,
+                jobs.append((sample, track_id, clip, max(0, seek), synco_core.audio_ordinal(info, stream), channel, last,
                              slice(None) if sum(counts) == 1 else (track["channel"] - 1) % 2))
         jobs.sort(key=lambda job: job[0])
         # Launch simultaneous channels before waiting on the first pipe.

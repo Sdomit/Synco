@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 from collections import Counter
 from datetime import datetime
@@ -74,7 +75,8 @@ def preferences(settings=None):
     if settings is None:
         from PySide6.QtCore import QSettings
         settings = QSettings("Synco", "Synco")
-    return dict(versioned=settings.value("versionedNames", True, type=bool),
+    return dict(quick_match=settings.value("quickMatch", True, type=bool),
+                versioned=settings.value("versionedNames", True, type=bool),
                 min_shot=settings.value("minShot", 3., type=float),
                 max_shot=settings.value("maxShot", 12., type=float))
 
@@ -249,7 +251,7 @@ def _merge(camera, plan, output, keep_camera, cancel, progress):
             pcm.seek(first * stride)
             filters = [f"aresample={round(rate*clock/scale)}", f"atrim=end_sample={last-first}"] if clock != scale else []
             args = ["-ss", f"{(lo-r['start'])/clock:.9f}", "-t", f"{(hi-lo)/clock:.9f}", "-i", r["path"],
-                    "-map", "0:a:0", "-ac", str(channels)]
+                    "-map", f"0:a:{core.audio_ordinal(r['info'])}", "-ac", str(channels)]
             args += ["-af", ",".join(filters)] if filters else ["-ar", str(rate)]
             units = round((hi-lo) / scale * frames / duration)
             def reading():
@@ -263,8 +265,8 @@ def _merge(camera, plan, output, keep_camera, cancel, progress):
         pcm.truncate(round(duration*rate)*stride)
     args = ["-itsoffset", f"{-delay:.9f}", "-i", camera["path"], "-f", "s24le", "-ar", str(rate),
             "-ac", str(channels), "-i", raw, "-map", "0:V:0", "-map", "1:a:0"]
-    if keep_camera:
-        args.extend(["-map", "0:a:0?"])
+    if keep_camera and info.get("has_audio"):
+        args.extend(["-map", f"0:a:{core.audio_ordinal(info)}?"])
     args += ["-map_metadata", "0", "-c:v", "copy", "-ar", "48000"]
     args += ["-c:a", "aac", "-b:a", "320k"] if output.suffix == ".mp4" else ["-c:a", "pcm_s24le"]
     if info.get("timecode"):
@@ -369,7 +371,7 @@ def _report_html(results, project, fps, formats, png):
         tc = "—" if start is None else core._edl_time(round(start*rate.fps), rate.timebase, 0)
         drift = r.get("drift_ppm")
         row = (Path(r["path"]).name, tc, info.get("timecode") or "—", f"{info.get('duration', 0):.3f} s",
-               "—" if confidence is None else f"{confidence:.1f}", "—" if drift is None else f"{drift:+.1f} ppm", status)
+               "—" if confidence is None else f"{confidence:.1f}", "—" if drift is None else f"{drift:+.1f} ppm", status, core.failure_line(r))
         by_camera.setdefault((severity, r.get("group", "")), []).append(row)
     title = escape(project)
     css = """body{font:14px sans-serif;color:#1d2630;background:white;max-width:1100px;margin:2em auto}
@@ -382,13 +384,15 @@ td,th{text-align:left;padding:.45em;border-bottom:1px solid #8795a5}img{width:10
              f'<p>{datetime.now().astimezone():%Y-%m-%d %H:%M %Z} · {placed}/{len(results)} clips placed · '
              f'{len(groups)} sync groups · {rate.fps:.3f} fps · Formats exported: '
              f'{escape(", ".join(formats) or "None")}</p>']
+    for log_path in dict.fromkeys(r.get("log_path") for r in results if r.get("log_path")):
+        parts.append(f"<p>Details: {escape(log_path)}</p>")
     for n, clock in sorted(groups.items()):
         parts.append(f'<p>Group {n+1} · {clock}</p>')
     parts.append(f'<img width="720" alt="Sync timeline" src="data:image/png;base64,{base64.b64encode(png).decode()}">')
     for (severity, group), rows in sorted(by_camera.items(), key=lambda entry: entry[0][0]):
         label = escape(Path(group).name or group)
         parts.append(f'<h2>{label} · {("Problem clips", "Review", "Placed")[severity]}</h2><table><thead><tr>')
-        parts.extend(f"<th>{s}</th>" for s in ("Clip", "Start TC", "Source TC", "Duration", "Confidence", "Drift", "Status"))
+        parts.extend(f"<th>{s}</th>" for s in ("Clip", "Start TC", "Source TC", "Duration", "Confidence", "Drift", "Status", "Friendly reason"))
         parts.append("</tr></thead><tbody>")
         for row in rows:
             parts.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>")
@@ -520,7 +524,7 @@ def read_media(inputs, existing=(), progress=None, scanned=None):
             info = dict(core.probe(str(path)), path=str(path))
         except Exception as exc:
             detail = str(exc).strip().splitlines()[-1].removeprefix(f"{path}: ") if str(exc).strip() else "Unreadable media"
-            info = dict(path=str(path), error=detail)
+            info = dict(path=str(path), error=detail, probe_error=str(exc), probe_traceback=traceback.format_exc())
         if not group and not any(info.get(k) for k in ("container", "model", "make", "file_family")):
             group = str(path.absolute().parent)
         info.update(group=group, auto_device=not group)
@@ -580,11 +584,16 @@ def _job(job, output, observed, formats, project, fps, cache, options, rough, pd
     status(job.name, "Syncing")
     try:
         results = core.sync(groups, metadata=added, detailed_progress=True, progress=stage(1), groups=groups, cache=cache,
-                            place_unmatched=options.get("place_unmatched", True), **(synco_cache.preferences() if cache else {}))
+                            quick_match=options.get("quick_match", True), place_unmatched=options.get("place_unmatched", True), **(synco_cache.preferences() if cache else {}))
     except InterruptedError:
         raise
     except Exception as exc:
-        results = [dict(path=str(p), group=g, start=None, info={}, error=str(exc)) for p, g in groups.items()]
+        friendly, hint = core.friendly_error(exc, {})
+        results = [dict(path=str(p), group=g, start=None, info={}, error=str(exc), friendly=friendly,
+                        hint=hint, log_path=getattr(exc, "log_path", None)) for p, g in groups.items()]
+    for result in results:
+        if result.get("friendly"):
+            progress(2, 5, f"{Path(result['path']).name} - {core.failure_line(result)}\nDetails: {result.get('log_path')}")
     rate = fps or auto_fps(results)
     name = job.name
     project = project or name
@@ -632,6 +641,7 @@ def _job(job, output, observed, formats, project, fps, cache, options, rough, pd
     state = "Failed" if errors else "Done"
     log = archive_path(archived, "synco.log")
     lines = [f"{datetime.now().isoformat()} {state}", *errors, *map(str, files)]
+    lines.extend(f"Details: {p}" for p in dict.fromkeys(r.get("log_path") for r in results) if p)
     log.write_text("\n".join(lines) + "\n", encoding="utf-8")
     progress(5, 5, state)
     return state
@@ -794,6 +804,7 @@ def main():
     parser.add_argument("--out", type=Path, help="destination folder for automatically named exports")
     parser.add_argument("--merge-dir", type=Path)
     parser.add_argument("--keep-camera-audio", action="store_true")
+    parser.add_argument("--no-quick-match", action="store_true")
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--pdf", action="store_true", help="also write the report as PDF")
     parser.add_argument("--rough-cut", action="store_true")
@@ -810,6 +821,7 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(f"Invalid input list: {exc}")
     options = preferences()
+    options["quick_match"] = options["quick_match"] and not args.no_quick_match
     options["place_unmatched"] = args.place_unmatched
     if args.legacy_names:
         options["versioned"] = False
@@ -869,7 +881,7 @@ def main():
             for target in core._existing_edls(output, groups):
                 validate(target)
         results = core.sync(groups, groups=groups, metadata=added, detailed_progress=True, progress=progress,
-                            cache=not args.no_cache, place_unmatched=args.place_unmatched,
+                            cache=not args.no_cache, place_unmatched=args.place_unmatched, quick_match=options["quick_match"],
                             **({} if args.no_cache else synco_cache.preferences()))
         read_failed = False
         print("Name\tGroup\tStart (s)\tConfidence\tStatus")
@@ -878,9 +890,7 @@ def main():
             group = result["group"]
             name = os.path.relpath(result["path"], group) if Path(group).is_absolute() else Path(result["path"]).name
             if "error" in result:
-                detail = result["error"].strip() or "Unknown read error"
-                status = f"error: {detail.splitlines()[-1]}"
-                print(f"{result['path']}: {status}", file=sys.stderr)
+                status = "error: " + core.failure_line(result)
                 read_failed = True
             elif start is not None:
                 status = core.placement_status(result)
@@ -890,6 +900,8 @@ def main():
                 status = "ambiguous"
             else:
                 status = "not synced"
+            if result.get("friendly"):
+                print(f"{result['path']}: {status if result.get('error') else core.failure_line(result)}\nDetails: {result['log_path']}", file=sys.stderr)
             print(name, group, "-" if start is None else f"{start:.3f}",
                   "-" if score is None else f"{score:.2f}", status, sep="\t")
         sys.stdout.flush()
@@ -935,6 +947,8 @@ def main():
                 for p in publish(directory, entries, project, options["versioned"]):
                     print(p)
     except (OSError, ValueError, RuntimeError) as exc:
+        if getattr(exc, "log_path", None):
+            parser.exit(1, " ".join(core.friendly_error(exc, {})) + f"\nDetails: {exc.log_path}\n")
         parser.exit(1, f"{' '.join(str(exc).splitlines())}\n")
     if missing_timeline:
         print("No synced clips to export", file=sys.stderr)

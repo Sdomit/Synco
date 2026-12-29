@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
+import logging
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from fractions import Fraction
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
@@ -25,7 +28,7 @@ import numpy as np
 
 import synco_cache
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 def _executable(name):
@@ -55,6 +58,81 @@ _worker = threading.local()
 _LOAD_BYTES = 1536 * 1024 ** 2
 
 
+def logs_directory():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Synco" / "logs"
+
+
+@lru_cache(maxsize=8)
+def _tool_version(binary):
+    return _run([binary, "-version"]).decode(errors="replace").splitlines()[0]
+
+
+@contextmanager
+def _run_log():
+    folder = logs_directory()
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("sync-%Y%m%d-%H%M%S")
+    suffix = ""
+    while True:
+        path = folder / f"{stamp}{suffix}.log"
+        try:
+            handler = logging.FileHandler(path, mode="x", encoding="utf-8")
+            break
+        except FileExistsError:
+            suffix = datetime.now().strftime("-%f")
+    log = logging.Logger(stamp)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.addHandler(handler)
+    try:
+        log.info("Synco %s | %s | Python %s", __version__, platform.platform(), platform.python_version())
+        for name, binary in (("ffmpeg", FFMPEG), ("ffprobe", FFPROBE)):
+            try:
+                version = _tool_version(binary) if binary else "missing"
+            except (OSError, RuntimeError, IndexError) as exc:
+                version = str(exc)
+            log.info("%s: %s -version: %s", name, binary, version)
+        yield log, str(path)
+    except Exception as exc:
+        log.exception("Sync failed")
+        exc.log_path = str(path)
+        raise
+    finally:
+        handler.close()
+        with suppress(OSError):
+            logs = sorted(folder.glob("sync-*.log"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for old in logs[20:]:
+                with suppress(OSError):
+                    old.unlink()
+
+
+def friendly_error(exc, info):
+    message = str(exc).casefold()
+    if "no usable audio" in message or info.get("has_audio") is False:
+        if info.get("audio_tracks") and all(t["codec"] == "apple_apac" for t in info["audio_tracks"]):
+            return "No usable audio track.", "The file only has spatial audio that ffmpeg cannot read."
+        return "No usable audio track.", "Choose a file with a readable audio track."
+    if "no audio signal" in message:
+        return "Audio too quiet or silent to match.", "Try a recording with clearer sound."
+    if "ambiguous" in message:
+        return "More than one audio match found.", "Try a longer recording with distinctive sound."
+    if "no match" in message:
+        return "No match found: this clip shares no sound with the others.", "Check that the recordings overlap."
+    if isinstance(exc, (PermissionError, FileNotFoundError)) or any(
+            word in message for word in ("permission denied", "access is denied", "no such file", "invalid data found", "being used")):
+        return "File is locked or unreadable.", "Check the path and that the file opens in a media player."
+    if isinstance(exc, _MediaError) or "ffmpeg" in message or "ffprobe" in message:
+        return "ffmpeg missing or failed.", "Check the ffmpeg installation and the file's audio codec."
+    return "Unexpected error.", "Open the run log for details."
+
+
+def failure_line(result):
+    return " ".join(filter(None, (result.get("friendly"), result.get("hint"))))
+
+
+class _MediaError(RuntimeError):
+    pass
+
+
 class _AnalysisPool:
     def __init__(self, workers):
         self.workers = workers
@@ -62,6 +140,7 @@ class _AnalysisPool:
         self.condition = threading.Condition()
         self.processes = set()
         self.decode_activity = {}
+        self.log = logging.getLogger(__name__)
         self.detailed = False
         self.stopped = False
         self.loading = 0
@@ -119,6 +198,18 @@ class _AnalysisPool:
 
 
 def _run(args):
+    try:
+        return _run_command(args)
+    except (RuntimeError, OSError) as exc:
+        pool = getattr(_worker, "pool", None)
+        command = subprocess.list2cmdline([str(arg) for arg in args])
+        exc.add_note("Failed command: " + command)
+        if pool is not None:
+            pool.log.info("Failed command: %s\n%s", command, exc)
+        raise
+
+
+def _run_command(args):
     require_ffmpeg()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     pool = getattr(_worker, "pool", None)
@@ -137,7 +228,7 @@ def _run(args):
             with pool.condition:
                 pool.processes.discard(proc)
     if proc.returncode:
-        raise RuntimeError(stderr.decode(errors="replace").strip() or f"{args[0]} failed")
+        raise _MediaError(stderr.decode(errors="replace").strip() or f"{args[0]} failed")
     return stdout
 
 
@@ -292,15 +383,51 @@ def _wave_ixml(path):
     return {}
 
 
+def _codec(stream):
+    if stream.get("codec_tag_string") == "apac":
+        return "apple_apac"
+    return (stream.get("codec_name") or "unknown").lower()
+
+
+_UNDECODABLE = {"apple_apac", "unknown", "none"}
+
+
+def audio_ordinal(info, index=0):
+    ordinals = info.get("audio_ordinals")
+    return index if ordinals is None else ordinals[index]
+
+
+def _source_channel(info, channel):
+    if channel and info.get("audio_tracks"):
+        offset = 0
+        for track in info["audio_tracks"]:
+            count = track["channels"]
+            if not track["skipped"]:
+                if channel <= count:
+                    return offset + channel
+                channel -= count
+            offset += count
+    return channel
+
+
+def _audio_fields(info, tracks):
+    usable = [t for t in tracks if not t["skipped"]]
+    info.update(audio_tracks=tracks, skipped_audio=[t["skipped"] for t in tracks if t["skipped"]],
+                audio_ordinals=[t["ordinal"] for t in usable], audio_streams=[t["channels"] for t in usable],
+                channels=sum(t["channels"] for t in usable), audio_starts=[t["start"] for t in usable],
+                channel_layout=[t["layout"] for t in usable], has_audio=bool(usable),
+                sample_rate=usable[0]["sample_rate"] if usable else None)
+
+
 def probe(path) -> dict:
     data = json.loads(_run([FFPROBE, "-v", "error", "-print_format", "json",
                             "-show_streams", "-show_format", path]))
     streams = data.get("streams", [])
     video = next((s for s in streams if s["codec_type"] == "video"
                   and not s.get("disposition", {}).get("attached_pic")), {})
-    audios = [s for s in streams if s["codec_type"] == "audio"]
+    raw_audio = [s for s in streams if s["codec_type"] == "audio"]
+    audios = [s for s in raw_audio if _codec(s) not in _UNDECODABLE]
     audio = audios[0] if audios else {}
-    channels = [int(s["channels"]) for s in audios]
     container = data.get("format", {})
     duration = _number(container.get("duration"))
     timecode = next((value for source in [video, *streams, container]
@@ -337,15 +464,21 @@ def probe(path) -> dict:
                 container=container_name, video_codec=video.get("codec_name"),
                 video_duration=_number(video.get("duration")), video_frames=int(_number(video.get("nb_frames")) or 0),
                 container_start=start_time(container),
-                channel_layout=[s.get("channel_layout") for s in audios],
                 fps=_number(video.get("avg_frame_rate")) or _number(video.get("r_frame_rate")),
                 width=video.get("width"), height=video.get("height"),
-                sample_rate=int(audio["sample_rate"]) if audio.get("sample_rate") else None,
-                channels=sum(channels), audio_streams=channels, timecode=timecode,
+                timecode=timecode,
                 time_reference=time_reference, video_start=start_time(video),
-                audio_starts=[start_time(s) for s in audios],
                 audio_depth=int(_number(audio.get("bits_per_raw_sample"))
                                 or _number(audio.get("bits_per_sample")) or 16) if audio else None)
+    tracks = []
+    for ordinal, stream in enumerate(raw_audio):
+        codec, index = _codec(stream), stream.get("index", ordinal)
+        reason = "spatial audio, not decodable" if codec == "apple_apac" else "not decodable"
+        tracks.append(dict(index=index, ordinal=ordinal, codec=codec, channels=int(stream.get("channels") or 0),
+                           sample_rate=int(_number(stream.get("sample_rate")) or 0), start=start_time(stream),
+                           layout=stream.get("channel_layout"), default=int(stream.get("disposition", {}).get("default", 0)),
+                           skipped=f"stream {index} {codec} ({reason})" if codec in _UNDECODABLE else None))
+    _audio_fields(info, tracks)
     info["record_start"], info["record_source"] = recording_time(info)
     return info
 
@@ -367,66 +500,129 @@ def _band_energy(samples, sr):
 _AUDIO_SCORE_SECONDS = 600
 
 
-def load_audio(path, sr=8000, *, info=None) -> np.ndarray:
+def _probe_chunks(duration, sr):
+    length, width = round(duration * sr), 45 * sr
+    return [(pos, min(length, pos + width)) for pos in (0, (length - width) // 2, length - width)]
+
+
+def load_audio(path, sr=8000, *, info=None, chunks=None) -> np.ndarray:
     if info is None:
         info = probe(path)
-    streams, video_start = info["audio_streams"], info["video_start"]
-    offsets = [round((start - video_start) * sr) if start is not None and video_start is not None else 0
+    streams = info["audio_streams"]
+    if not streams:
+        raise _MediaError("No usable audio track: " + ", ".join(info.get("skipped_audio", [])))
+    video = info.get("video_start")
+    offsets = [round((start - video) * sr) if start is not None and video is not None else 0
                for start in info["audio_starts"]]
-
+    duration = info["duration"]
     pool = getattr(_worker, "pool", None)
-    duration = info.get("duration") or 0
     preview = min(duration, _AUDIO_SCORE_SECONDS) * len(streams) if streams != [1] else 0
+    total = sum(end - pos for pos, end in chunks) / sr * len(streams) if chunks else duration + preview
     decoded = 0.
+    failures = {}
 
-    def decode(index, channel=None, seconds=None):
+    def decode(index, *, channel=None, seconds=None, seek=None):
         nonlocal decoded
-        args = [FFMPEG, "-nostdin", "-v", "error", "-i", path, "-map", f"0:a:{index}",
-                "-ar", str(sr), "-f", "f32le"]
-        trim = max(0, -offsets[index])
+        args = [FFMPEG, "-nostdin", "-v", "error"]
+        if seek is not None:
+            args.extend(["-ss", f"{seek:.9f}"])
+        args.extend(["-i", path, "-map", f"0:a:{audio_ordinal(info, index)}", "-ar", str(sr), "-f", "f32le"])
+        if channel is not None:
+            args.extend(["-af", f"pan=mono|c0=c{channel}"])
+        else:
+            args.extend(["-af", "asetpts=N/SR/TB"])
+        if seconds is not None:
+            args.extend(["-t", str(seconds)])
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "audio.f32"
-            if seconds is not None:
-                filters = ["-af", "asetpts=N/SR/TB", "-t", str(seconds)]
-                channels = streams[index]
-            else:
-                filters = ["-af", f"pan=mono|c0=c{channel}"]
-                channels = 1
+            count = streams[index] if channel is None else 1
             if pool and pool.detailed:
-                pool.decode_activity[str(path)] = output, 4 * channels * sr, decoded, duration + preview
-            _run([*args, *filters, output])
+                pool.decode_activity[str(path)] = output, 4 * count * sr, decoded, total
+            _run([*args, output])
             decoded += min(seconds or duration, duration)
             samples = np.fromfile(output, dtype="<f4")
-            if seconds is not None:
-                samples = samples.reshape(-1, channels)
-            return samples[trim:]
+        if channel is None:
+            samples = samples.reshape(-1, count)
+        return samples if seek is not None else samples[max(0, -offsets[index]):]
 
-    def padded(samples, index):
-        padding = offsets[index]
-        return np.pad(samples, (padding, 0)) if padding > 0 else samples
+    def failed(index, exc):
+        if pool:
+            pool.check()
+        failures[index] = f"stream 0:a:{audio_ordinal(info, index)}: {exc}"
 
-    if len(streams) == 1 and streams[0] == 1:
-        samples = decode(0, channel=0)
-        limit = max(0, round(_AUDIO_SCORE_SECONDS * sr) + min(0, offsets[0]))
-        if (_band_energy(samples[:limit], sr) > 0 or
-                (len(samples) > limit and _band_energy(samples, sr) > 0)):
-            return padded(samples, 0)
+    def finish(samples):
+        if failures and info.get("audio_tracks"):
+            for index, error in failures.items():
+                info["audio_tracks"][audio_ordinal(info, index)]["skipped"] = error
+            _audio_fields(info, info["audio_tracks"])
+        return samples
+
+    def padded(mono, index):
+        return np.pad(mono, (offsets[index], 0)) if offsets[index] > 0 else mono
+
+    if chunks:
+        winner, best = None, -1.
+        for index, channels in enumerate(streams):
+            pieces = []
+            energy = np.zeros(channels)
+            try:
+                for start, end in chunks:
+                    pos = max(start, offsets[index])
+                    if pos >= end:
+                        continue
+                    if start == 0:
+                        # ponytail: any input -ss drops AAC priming (one 1024-sample frame), so the first chunk decodes from the top.
+                        block = decode(index, seconds=(end - pos + max(0, -offsets[index])) / sr)[:end - pos]
+                    else:
+                        origin = video if video is not None else (info["audio_starts"][index] or 0)
+                        seek = max(0., pos / sr + origin - (info.get("container_start") or 0))
+                        block = decode(index, seek=seek, seconds=(end - pos) / sr)[:end-pos]
+                    energy += [_band_energy(block[:, ch], sr) for ch in range(channels)]
+                    pieces.append((pos, block))
+            except (RuntimeError, OSError, ValueError) as exc:
+                failed(index, exc)
+                continue
+            ch = int(np.argmax(energy))
+            if energy[ch] > best:
+                best = energy[ch]
+                winner = [(pos, block[:, ch].copy()) for pos, block in pieces]
+        if winner is not None:
+            samples = np.zeros(round(duration * sr), dtype=np.float32)
+            for pos, block in winner:
+                samples[pos:pos + len(block)] = block
+            return finish(samples)
     else:
-        for seconds in (_AUDIO_SCORE_SECONDS, None):
-            winner, best_energy = None, 0.0
+        for seconds in ([None] if streams == [1] else [_AUDIO_SCORE_SECONDS, None]):
+            candidates = []
             for index, channels in enumerate(streams):
-                if seconds is None:
-                    energies = [_band_energy(decode(index, channel=ch), sr) for ch in range(channels)]
-                else:
-                    samples = decode(index, seconds=seconds)
-                    energies = [_band_energy(samples[:, ch], sr) for ch in range(channels)]
-                    del samples
-                channel = int(np.argmax(energies))
-                if energies[channel] > best_energy:
-                    winner, best_energy = (index, channel), energies[channel]
-            if winner is not None:
-                index, channel = winner
-                return padded(decode(index, channel=channel), index)
+                if index in failures:
+                    continue
+                try:
+                    if seconds is not None:
+                        block = decode(index, seconds=seconds)
+                        energies = [_band_energy(block[:, ch], sr) for ch in range(channels)]
+                        del block
+                    else:
+                        energies = []
+                        for ch in range(channels):
+                            mono = decode(index, channel=ch)
+                            energy = _band_energy(mono[:_AUDIO_SCORE_SECONDS * sr], sr) if streams == [1] else 0
+                            energies.append(energy or _band_energy(mono, sr))
+                            if streams == [1] and energies[-1]:
+                                return finish(padded(mono, index))
+                    ch = int(np.argmax(energies))
+                    if energies[ch] > 0:
+                        candidates.append((energies[ch], index, ch))
+                except (RuntimeError, OSError, ValueError) as exc:
+                    failed(index, exc)
+            for _, index, ch in sorted(candidates, key=lambda candidate: -candidate[0]):
+                try:
+                    mono = decode(index, channel=ch)
+                    return finish(padded(mono, index))
+                except (RuntimeError, OSError) as exc:
+                    failed(index, exc)
+    if len(failures) == len(streams):
+        raise _MediaError("\n".join([*info.get("skipped_audio", []), *failures.values()]))
     raise ValueError(f"No audio signal in the 100-3500 Hz band in {Path(path).name}")
 
 
@@ -454,6 +650,7 @@ def _taper(x, sr):
 
 class _Clip:
     def __init__(self, samples, sr):
+        self.chunks = None
         self.samples = x = np.array(samples, dtype=np.float32, copy=True)
         self.energy = np.empty(0)
         if not len(x):
@@ -491,6 +688,9 @@ def _windows(clip, sr):
     def energy(starts):
         return np.interp(starts + width, times, sums) - np.interp(starts, times, sums)
 
+    if clip.chunks:
+        starts = [pos for left, right in clip.chunks for pos in (left, right - width)]
+        return width, sorted(starts, key=energy, reverse=True)
     starts = [0, last]
     segments = min(4, length // width)
     for i in range(segments):
@@ -659,7 +859,7 @@ def _splice(long, short, windows, missing, offset, sr, spectra, threshold):
     return False
 
 
-def _match(a, b, sr, min_confidence, cache):
+def _match(a, b, sr, min_confidence, cache, evidence=None):
     swapped = len(a) < len(b)
     long, short = (b, a) if swapped else (a, b)
     if not len(short) or not short.energy.any() or not long.energy.any():
@@ -691,7 +891,7 @@ def _match(a, b, sr, min_confidence, cache):
             if segmented and primary_score < threshold:
                 continue
             offset = lag - first
-            offsets, scores = [offset], [primary_score]
+            offsets, scores, positions = [offset], [primary_score], [first]
             missing = set(starts) - {first}
             coverable = False
             for start in starts:
@@ -701,6 +901,7 @@ def _match(a, b, sr, min_confidence, cache):
                 coverable = True
                 actual, score = _local(long.samples, windows[start], start, predicted, sr, spectra)
                 if score >= threshold and abs(actual - predicted) <= 0.010 * sr + 250e-6 * abs(start - first):
+                    positions.append(start)
                     offsets.append(actual - start)
                     scores.append(score)
                     missing.remove(start)
@@ -708,15 +909,16 @@ def _match(a, b, sr, min_confidence, cache):
                 _, scores[0] = _local(long.samples, windows[first], first, lag, sr, spectra, fixed=True)
                 strength = float(np.mean(scores))
                 if strength >= min_confidence:
-                    matches.append((strength, float(np.median(offsets)), missing))
+                    confirmed = {p: d for p, d, s in zip(positions, offsets, scores) if s >= threshold}
+                    matches.append((strength, float(np.median(offsets)), missing, confirmed))
             elif (not coverable and lag == peaks[0][0] and primary_score >= max(threshold, ceiling)
                   and (len(peaks) == 1 or value >= 2 * peaks[1][1])):
                 single = offset, primary_score
         if matches:
             matches.sort(key=lambda match: match[0], reverse=True)
-            score, offset, missing = matches[0]
+            score, offset, missing, confirmed = matches[0]
             if any(other >= 0.75 * score and abs(pos - offset) > 0.3 * sr
-                   for other, pos, _ in matches[1:]):
+                   for other, pos, _, _ in matches[1:]):
                 return 0.0, 0.0, True
             if len(missing) >= 2 and _splice(long, short, windows, missing, offset, sr, spectra, threshold):
                 return 0.0, 0.0, False
@@ -724,6 +926,8 @@ def _match(a, b, sr, min_confidence, cache):
             offset, score = single
         else:
             continue
+        if evidence is not None:
+            evidence.update(width=width, offsets=confirmed if matches else {first: offset})
         return (-offset if swapped else offset) / sr, score, False
     return 0.0, 0.0, False
 
@@ -870,10 +1074,10 @@ def _clock_fit(parent, child, offset, sr, threshold):
     return offsets[0] - slope * (first + width / 2) / sr, slope
 
 
-def _analyze(path, group, sr, folder, pool, metadata=None):
+def _prepare(path, group, sr, folder, pool, metadata):
     result = dict(path=str(path), group=group, info={}, start=None, confidence=None,
                   reference=False, nudge=0.0, manual=False, drift_ppm=None, placement=None, record_start=None, record_source=None)
-    base = body = samples = None
+    base = body = revision = None
     try:
         pool.check()
         if folder is not None:
@@ -883,57 +1087,117 @@ def _analyze(path, group, sr, folder, pool, metadata=None):
                 body = synco_cache.metadata(base, revision)
         if body:
             info = dict(body["info"], path=str(path))
-        elif metadata is None:
+        elif metadata and metadata.get("error"):
+            if metadata.get("probe_traceback"):
+                pool.log.info("%s\n%s", path, metadata["probe_traceback"])
+            raise _MediaError(metadata.get("probe_error") or metadata["error"])
+        elif metadata is None or ("audio_streams" in metadata and "audio_ordinals" not in metadata):
             info = dict(probe(path))
         else:
-            if metadata.get("error"):
-                raise ValueError(metadata["error"])
             info = {k: v for k, v in metadata.items() if k not in ("group", "auto_device")}
         result["info"] = info
         if info.get("creation_time"):
             info["creation_time"] = _utc(info["creation_time"])
         result["record_start"], result["record_source"] = recording_time(dict(info, path=str(path)))
-        if info["has_audio"]:
-            duration = info["duration"]
-            channels = max(info.get("audio_streams") or [1])
-            # Include mono normalization and multichannel scoring buffers.
-            size = max(2 * duration, 3 * channels * min(duration, _AUDIO_SCORE_SECONDS)) * sr * 4
-            with pool.reserve(size if duration > 0 else _LOAD_BYTES):
-                mono, envelope = synco_cache.arrays(base, body) if body else (None, None)
+    except Exception as exc:
+        _file_error(result, exc, pool)
+    return result, (base, body, revision)
+
+
+def _file_error(result, exc, pool):
+    pool.log.exception("File failed: %s", result["path"])
+    result["error"] = str(exc)
+    result["friendly"], result["hint"] = friendly_error(exc, result["info"])
+
+
+def _analyze(path, result, cache_entry, sr, pool, quick=False):
+    if result.get("error"):
+        return None
+    info = result["info"]
+    base, body, revision = cache_entry
+    try:
+        if not info["has_audio"]:
+            if base and not body:
+                with suppress(OSError):
+                    synco_cache.save(base, revision, info, None, None)
+            if info.get("skipped_audio"):
+                raise _MediaError("No usable audio track: " + ", ".join(info["skipped_audio"]))
+            return None
+        duration = info["duration"]
+        channels = max(info.get("audio_streams") or [1])
+        size = max(2 * duration, 3 * channels * min(duration, _AUDIO_SCORE_SECONDS)) * sr * 4
+        with pool.reserve(size if duration > 0 else _LOAD_BYTES):
+            mono, envelope = synco_cache.arrays(base, body) if body else (None, None)
+            chunks = None
+            if mono is None:
+                if quick:
+                    chunks = _probe_chunks(duration, sr)
+                    try:
+                        mono = load_audio(path, sr, info=info, chunks=chunks)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        pool.check()
+                        pool.log.info("%s quick match rejected: %s, falling back", path, exc)
+                        result["quick_fallback"] = True
+                        chunks = None
                 if mono is None:
                     mono = load_audio(path, sr, info=info)
-                    pool.check()
-                    peaks = np.maximum.reduceat(np.abs(mono), np.arange(0, len(mono), sr // 20))
-                    peak = peaks.max(initial=0)
-                    envelope = (peaks / peak if peak else peaks).astype(np.float16)
-                    if base:
-                        with suppress(OSError):
-                            synco_cache.save(base, revision, info, mono, envelope)
-                result["envelope"] = envelope
-                samples = _Clip(mono, sr)
-                del mono
-        elif base and not body:
-            with suppress(OSError):
-                synco_cache.save(base, revision, info, None, None)
-        if body:
-            with suppress(OSError):
-                os.utime(base.with_suffix(".json"))
+                pool.check()
+                peaks = np.maximum.reduceat(np.abs(mono), np.arange(0, len(mono), sr // 20))
+                peak = peaks.max(initial=0)
+                envelope = (peaks / peak if peak else peaks).astype(np.float16)
+                if base and not chunks:
+                    with suppress(OSError):
+                        synco_cache.save(base, revision, info, mono, envelope)
+            elif body:
+                with suppress(OSError):
+                    os.utime(base.with_suffix(".json"))
+            result["envelope"] = envelope
+            samples = _Clip(mono, sr)
+            samples.chunks = chunks
+            return samples
     except Exception as exc:
-        result["error"] = str(exc)
-    return result, samples
+        _file_error(result, exc, pool)
+        return None
 
 
 def sync(paths, progress=None, min_confidence=_CONFIDENCE_FLOOR, *, groups=None, cache=True,
-         workers=None, cache_dir=None, cache_limit=synco_cache.DEFAULT_LIMIT, place_unmatched=True, detailed_progress=False, metadata=None) -> list[dict]:
+         workers=None, cache_dir=None, cache_limit=synco_cache.DEFAULT_LIMIT, place_unmatched=True,
+         detailed_progress=False, metadata=None, quick_match=True) -> list[dict]:
     maximum = min(8, os.cpu_count() or 1)
     folder = synco_cache.directory(cache_dir) if cache else None
-    with _AnalysisPool(maximum if workers is None else min(maximum, workers)) as pool:
+    with _run_log() as (log, log_path), _AnalysisPool(maximum if workers is None else min(maximum, workers)) as pool:
+        paths = list(paths)
+        for path in paths:
+            log.info("Input: %s", path)
+        pool.log = log
         pool.detailed = bool(progress and detailed_progress)
-        results = _sync(list(paths), progress, min_confidence, groups, folder, pool, place_unmatched, cache_limit, metadata)
+        results = _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched,
+                        cache_limit, metadata, quick_match)
+        for result in results:
+            result["log_path"] = log_path
+            info, path = result["info"], Path(result["path"])
+            size = None
+            with suppress(OSError):
+                size = path.stat().st_size
+            log.info("File %s | size=%s duration=%s container=%s video=%s fps=%s resolution=%sx%s "
+                     "device=%s %s group=%s record_start=%s source=%s", path, size, info.get("duration"),
+                     info.get("container"), info.get("video_codec"), info.get("fps"), info.get("width"),
+                     info.get("height"), info.get("make"), info.get("model"), result["group"],
+                     result["record_start"], result["record_source"])
+            for track in info.get("audio_tracks", []):
+                log.info("Audio stream %(index)s (0:a:%(ordinal)s) codec=%(codec)s channels=%(channels)s "
+                         "sample_rate=%(sample_rate)s default=%(default)s %(status)s",
+                         dict(track, status=track["skipped"] or "used"))
+            if result["start"] is None and not result.get("error"):
+                message = ("No usable audio track" if info.get("has_audio") is False else
+                           "Ambiguous match" if result.get("ambiguous") else "No match found")
+                result["match_error"] = message
+                result["friendly"], result["hint"] = friendly_error(message, info)
+                log.info("%s: %s", path, failure_line(result), stack_info=True)
     return results
 
 
-def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched, cache_limit, metadata):
+def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched, cache_limit, metadata, quick_match):
     known = {Path(i["path"]): i for i in metadata or ()}
     group_keys = {Path(p): str(key) for p, key in (groups or {}).items()}
     total = len(paths) + math.comb(len(paths), 2)
@@ -946,13 +1210,12 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
     results, audio = [], {}
     sr = 8000
 
-    def analyze(path):
+    def prepare(path):
         group = group_keys.get(Path(path), str(Path(path).parent))
-        return _analyze(path, group, sr, folder, pool, known.get(Path(path)))
+        return _prepare(path, group, sr, folder, pool, known.get(Path(path)))
 
     read_done = 0.
-    def reading(path, waiting):
-        nonlocal read_done
+    def decode_progress(path):
         fraction, detail = 0., ""
         if activity := pool.decode_activity.get(str(path)):
             output, stride, decoded, seconds = activity
@@ -962,11 +1225,30 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
             if seconds:
                 fraction = min(.999, actual / seconds)
                 detail = f" - decoded {actual:.1f}s of {seconds:.1f}s"
-        read_done = max(read_done, len(results) + fraction)
-        report(read_done, f"Reading {Path(path).name} ({len(results)+1} of {len(paths)}){detail}")
+        return fraction, detail
 
-    for i, (result, samples) in enumerate(pool.ordered(analyze, paths, reading)):
+    def reading(i, waiting):
+        nonlocal read_done
+        path = paths[i]
+        fraction, detail = decode_progress(path)
+        read_done = max(read_done, read_count + fraction)
+        report(read_done, f"Reading {Path(path).name} ({read_count+1} of {len(paths)}){detail}")
+
+    entries = []
+    def probing(path, waiting):
+        report(0, f"Checking metadata - {Path(path).name}")
+    for result, entry in pool.ordered(prepare, paths, probing):
         results.append(result)
+        entries.append(entry)
+    longest = max((i for i, r in enumerate(results) if r["info"].get("has_audio")),
+                  key=lambda i: results[i]["info"]["duration"], default=None)
+    def analyze(i):
+        info = results[i]["info"]
+        quick = quick_match and i != longest and info.get("has_video") and info["duration"] > 360
+        return _analyze(paths[i], results[i], entries[i], sr, pool, quick)
+    read_count = 0
+    for i, samples in enumerate(pool.ordered(analyze, range(len(paths)), reading)):
+        read_count += 1
         if samples:
             audio[i] = samples
 
@@ -990,28 +1272,82 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
     # lies inside a recorder searched by the other, reuse those edges. Two
     # protruding clips may bridge a gap beyond either recorder's coverage.
     recorders = {i for i in audio if not results[i]["info"]["has_video"] and len(audio[i]) >= 120 * sr}
+    locks = [threading.Lock() for _ in paths]
+    def ensure_full(i):
+        if audio[i] is not None and audio[i].chunks:
+            audio[i] = _analyze(paths[i], results[i], entries[i], sr, pool)
+        return audio[i]
+
+    def match_pair(parent, i, spectra):
+        # A child can be compared with several frontier clips in parallel.
+        with locks[parent]:
+            ref = ensure_full(parent)
+        with locks[i]:
+            child = audio[i]
+            if ref is None or child is None:
+                return (0., 0., False), None
+            quick = bool(child.chunks)
+            evidence = {}
+            quick_fit = reason = None
+            if quick and len(ref) < len(child):
+                reason = "reference is shorter than the camera clip"
+            else:
+                hit = _match(ref, child, sr, min_confidence, spectra, evidence)
+                if quick:
+                    starts = evidence.get("offsets", {})
+                    chunks = {n for n, (lo, hi) in enumerate(child.chunks) for pos in starts
+                              if lo <= pos and pos + evidence["width"] <= hi}
+                    if hit[2] or hit[1] < max(_CONFIDENCE_FLOOR, min_confidence):
+                        reason = "ambiguous or insufficient confidence"
+                    elif len(chunks) < 2:
+                        reason = "fewer than two corroborating chunks"
+                    else:
+                        # Each lag measures the offset near the centre of its window.
+                        positions = np.array(list(starts)) + evidence["width"] / 2
+                        slope, origin = np.polyfit(positions / sr, np.array(list(starts.values())) / sr, 1)
+                        quick_fit = float(origin), float(slope)
+            if reason:
+                pool.log.info("%s vs %s quick match rejected: %s, falling back", paths[parent], paths[i], reason)
+                results[i]["quick_fallback"] = True
+                child = ensure_full(i)
+                evidence.clear()
+                hit = _match(ref, child, sr, min_confidence, spectra, evidence) if child else (0., 0., False)
+            pool.log.info("Pair %s vs %s offset=%s confidence=%s ambiguous=%s windows=%s mode=%s", paths[parent],
+                          paths[i], *hit, sorted(evidence.get("offsets", {})), "fallback" if reason else "quick" if quick else "full")
+            return hit, quick_fit
+
+    match_done = 0
+    def pair_progress(i, message):
+        nonlocal match_done
+        fraction = 0.
+        if results[i].get("quick_fallback") and pool.detailed:
+            fraction, detail = decode_progress(paths[i])
+            message += " - full match fallback" + detail
+        match_done = max(match_done, len(paths) + matched + fraction * .8)
+        report(match_done, message)
+
     direct, anchored, covered_by = {}, set(), {}
     if len(recorders) > 1:
         for ref in sorted(recorders):
-            children = [i for i in audio if i not in recorders and len(audio[i]) <= len(audio[ref])]
+            children = [i for i in audio if i not in recorders and audio[i] and len(audio[i]) <= len(audio[ref])]
             spectra = {"lock": threading.Lock()}
 
             def search(i):
-                return i, _match(audio[ref], audio[i], sr, min_confidence, spectra)
+                return i, match_pair(ref, i, spectra)
 
             def searching(i, waiting):
-                report(len(paths) + matched, f"Searching {Path(paths[ref]).name} for {Path(paths[i]).name}")
+                pair_progress(i, f"Searching {Path(paths[ref]).name} for {Path(paths[i]).name}")
 
             for i, hit in pool.ordered(search, children, searching):
                 matched += 1
                 direct[ref, i] = hit
-                offset, score, _ = hit
+                (offset, score, _), _ = hit
                 if score:
                     anchored.add(i)
                     if 0 <= offset and offset * sr + len(audio[i]) <= len(audio[ref]):
                         covered_by[i] = ref
     while remaining:
-        seed = min(remaining, key=lambda i: (-len(audio[i]), order[i]))
+        seed = min(remaining, key=lambda i: (-len(audio[i]) if audio[i] else 0, order[i]))
         remaining.remove(seed)
         starts = {seed: 0.0}
         scales = {seed: 1.0}
@@ -1019,12 +1355,12 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
         while frontier and remaining:
             pairs, best = {}, {}
 
-            def consider(parent, i, hit):
-                offset, score, repeated = hit
+            def consider(parent, i, pair):
+                (offset, score, repeated), quick_fit = pair
                 if repeated:
                     ambiguous.add(i)
                 if score and (i not in best or score > best[i][0]):
-                    best[i] = score, parent, offset
+                    best[i] = score, parent, offset, quick_fit
 
             for parent in frontier:
                 for i in remaining:
@@ -1036,11 +1372,13 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
                         consider(parent, i, direct[parent, i])
                         continue
                     if (i, parent) in direct:
-                        offset, score, repeated = direct[i, parent]
-                        consider(parent, i, (-offset, score, repeated))
+                        (offset, score, repeated), _ = direct[i, parent]
+                        consider(parent, i, ((-offset, score, repeated), None))
                         continue
                     if (parent in anchored and i in anchored and
                             ((covered_by.get(parent), i) in direct or (covered_by.get(i), parent) in direct)):
+                        continue
+                    if not audio[i] or not audio[parent]:
                         continue
                     long = parent if len(audio[parent]) >= len(audio[i]) else i
                     pairs.setdefault(long, []).append((min(len(audio[parent]), len(audio[i])), parent, i))
@@ -1058,19 +1396,23 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
 
             def compare(job):
                 parent, i, spectra = job
-                return parent, i, _match(audio[parent], audio[i], sr, min_confidence, spectra)
+                return parent, i, match_pair(parent, i, spectra)
 
             def matching(job, waiting):
                 prefix = "Waiting for" if waiting else "Matching"
-                report(len(paths) + matched,
-                       f"{prefix} {Path(paths[job[1]]).name} ({matched + 1} of {comparisons})")
+                pair_progress(job[1], f"{prefix} {Path(paths[job[1]]).name} ({matched + 1} of {comparisons})")
 
             for parent, i, hit in pool.ordered(compare, jobs(), matching):
                 matched += 1
                 consider(parent, i, hit)
             def fit(i):
-                score, parent, offset = best[i]
+                score, parent, offset, quick_fit = best[i]
                 offset, slope = _clock_fit(audio[parent], audio[i], offset, sr, min_confidence)
+                quick = quick_fit is not None
+                if quick and slope is None:
+                    offset, slope = quick_fit
+                pool.log.info("Placed %s vs %s offset=%s confidence=%s drift=%s quick=%s", paths[parent], paths[i], offset, score, slope, quick)
+                results[i]["quick"] = quick
                 return i, score, parent, offset, slope
 
             def fitting(i, waiting):
@@ -1098,7 +1440,7 @@ def _sync(paths, progress, min_confidence, groups, folder, pool, place_unmatched
                 anchors.setdefault(r["group"], []).append(r)
         for r in results:
             stamp = r.get("record_start")
-            if r["start"] is None and stamp is not None and r["group"] in anchors and r.get("info", {}).get("duration"):
+            if not r.get("error") and r["start"] is None and stamp is not None and r["group"] in anchors and r.get("info", {}).get("duration"):
                 a = min(anchors[r["group"]], key=lambda a: abs(stamp - a["record_start"]))
                 r.update(start=a["start"] + (stamp - a["record_start"]), component=a["component"], placement="timestamp")
         first = min((r["start"] for r in results if r["start"] is not None), default=0)
@@ -1420,7 +1762,7 @@ def export_xmeml(results, out_path, fps, seq_name="Synco Multicam", names=None, 
             _file_element(item, Path(os.path.abspath(result["path"])), result["info"], rate, files)
             source = ET.SubElement(item, "sourcetrack")
             _tag(source, "mediatype", kind)
-            _tag(source, "trackindex", channel)
+            _tag(source, "trackindex", _source_channel(result["info"], channel) if kind == "audio" else channel)
             speed = _speed(result, drift_fix)
             if speed != 1:
                 effect = ET.SubElement(ET.SubElement(item, "filter"), "effect")
@@ -1558,7 +1900,7 @@ def export_fcpxml(results, out_path, fps, seq_name="Synco Multicam", names=None,
             if roles:
                 item.set("audioRole", next(iter(roles.values())))
                 for ch in range(1, (info["channels"] or 1) + 1):
-                    channel = ET.SubElement(item, "audio-channel-source", srcCh=str(ch),
+                    channel = ET.SubElement(item, "audio-channel-source", srcCh=str(_source_channel(info, ch)),
                                             active="1" if ch in roles else "0")
                     if ch in roles:
                         channel.set("role", roles[ch])
@@ -1723,7 +2065,7 @@ def export_otio(results, out_path, fps, seq_name="Synco Multicam", names=None, *
             if clip["speed"] != 1:
                 item.effects.append(otio.schema.LinearTimeWarp(time_scalar=clip["speed"]))
             item.metadata["synco"] = dict(group=track["group"], component=result.get("component"),
-                                          confidence=result.get("confidence"), channel=track["channel"])
+                                          confidence=result.get("confidence"), channel=_source_channel(info, track["channel"]))
             target.append(item)
             cursor = clip["end"]
     advance(out_path)
@@ -1740,7 +2082,16 @@ def _aaf_master(file, path, info, rate, probe_path=None):
     if physical.is_file() and path.suffix.lower() in (".wav", ".aif", ".aiff", ".mov", ".mp4", ".m4a"):
         metadata = json.loads(_run([FFPROBE, "-v", "error", "-of", "json", "-show_format", "-show_streams", physical]))
         streams = [s for s in metadata["streams"] if not s.get("disposition", {}).get("attached_pic")]
-        metadata["streams"] = streams
+        usable = set(info.get("audio_ordinals", ()))
+        audio_index = -1
+        selected = []
+        for stream in streams:
+            if stream["codec_type"] == "audio":
+                audio_index += 1
+                if _codec(stream) in _UNDECODABLE or ("audio_ordinals" in info and audio_index not in usable):
+                    continue
+            selected.append(stream)
+        metadata["streams"] = streams = selected
         for s in streams:
             if s["codec_type"] == "audio":
                 s.setdefault("duration_ts", round(info["duration"] * int(s["sample_rate"])))
@@ -1774,7 +2125,7 @@ def _aaf_master(file, path, info, rate, probe_path=None):
         src_slot.segment = file.create.SourceClip(media_kind=kind, length=length)
         slot = master.create_timeline_slot(str(native))
         slot.segment = source.create_source_clip(src_slot.slot_id, length=length)
-        src_slot["PhysicalTrackNumber"].value = slot["PhysicalTrackNumber"].value = channel or 1
+        src_slot["PhysicalTrackNumber"].value = slot["PhysicalTrackNumber"].value = _source_channel(info, channel) or 1
         slots[channel] = slot
     if info.get("timecode") or info.get("time_reference") is not None:
         clock = _snap_rate(info.get("fps") or rate.fps)
