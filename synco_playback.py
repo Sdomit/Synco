@@ -272,7 +272,6 @@ class CameraTile(QFrame):
         self.track, self.clip = track, None
         self.target, self.running = 0, False
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
         self.stack = QStackedWidget()
         self.blank = QLabel("No clip")
@@ -360,8 +359,7 @@ class CameraGrid(QFrame):
     def __init__(self):
         super().__init__()
         self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(6, 6, 6, 6)
-        self.grid.setSpacing(4)
+        self.presenting = False
         self.empty = QLabel()
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setObjectName("secondary")
@@ -369,6 +367,16 @@ class CameraGrid(QFrame):
         self.tiles = {}
         self.selected = None
         self.cameras = []
+
+    def set_presentation(self, on, multi):
+        self.presenting = on
+        margin = 0 if on else 6
+        self.grid.setContentsMargins(margin, margin, margin, margin)
+        self.grid.setSpacing(0 if on else 4)
+        edge = 0 if on else 1
+        for tile in self.tiles.values():
+            tile.layout().setContentsMargins(edge, edge, edge, edge)
+            tile.label.setVisible(multi or not on)
 
     def single_target(self, frame, fps):
         # The picked camera wins while it has footage at the playhead, otherwise the topmost camera that does.
@@ -401,6 +409,7 @@ class CameraGrid(QFrame):
                 self.tiles[tid] = CameraTile(track)
                 self.tiles[tid].picked.connect(self.picked)
             self.grid.addWidget(self.tiles[tid], i // cols, i % cols)
+        self.set_presentation(self.presenting, multi)
         self.empty.setVisible(not shown)
         self.empty.setText("No visible cameras" if tracks else "Sync clips to preview")
         return max(0, len(cameras) - 9) if multi else 0

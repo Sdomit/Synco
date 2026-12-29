@@ -17,7 +17,7 @@ import numpy as np
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QFontInfo, QDragEnterEvent, QDropEvent, QPalette
+from PySide6.QtGui import QFontInfo, QDragEnterEvent, QDropEvent, QPalette, QWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton
 
@@ -25,7 +25,7 @@ import synco_core
 import synco_cache
 import synco_tools
 from synco_app import (THEME, NO_POSITION, Cancelled, ClipModel, ClipRow, ExportDialog, SyncoApp,
-                       configure, key_for, wedding_demo)
+                       configure, key_for, present_screen, wedding_demo)
 from synco_playback import Mixer, active_tracks, clip_at, frame_timecode, grid_size
 from synco_core import (FFMPEG, _pathurl, _place_components, _snap_rate, export_xmeml, find_offset,
                         load_audio, probe, require_ffmpeg, sync)
@@ -759,6 +759,93 @@ def test_batch_dialog():
                 [b.objectName() for b in dialog.findChildren(QPushButton) if b.text() == "Run batch"])):
         window.batch()
     assert opened == [["primary"]]
+
+
+def test_presentation():
+    class Screen:
+        def __init__(self, name, width, height):
+            self.name = lambda: name
+            self.size = lambda: QSize(width, height)
+
+    main = Screen("Main", 1920, 1080)
+    side = Screen("Side", 1080, 1920)
+    wide = Screen("Wide", 2560, 1440)
+    assert present_screen([main], main, "") is main
+    assert present_screen([side, main], main, "") is side
+    assert present_screen([main, side, wide], main, "") is wide
+    assert present_screen([main, side, wide], main, "Side") is side
+    assert present_screen([main, side], main, "Main") is main
+    assert present_screen([main, side, wide], main, "Missing") is wide
+
+    with gui() as w:
+        viewer = w.viewer
+        panel = viewer.parentWidget()
+        layout = panel.layout()
+        slot = layout.indexOf(viewer)
+        assert not w.present_button.isEnabled() and not w.present_action.isEnabled()
+        w.toggle_presentation()
+        assert w.presentation is None and viewer.parentWidget() is panel
+        w.sync_finished(wedding_demo()[:-2])
+        assert w.present_button.isEnabled() and w.present_action.isEnabled()
+        tile = next(iter(viewer.tiles.values()))
+        player = tile.player
+        margins, spacing = viewer.grid.contentsMargins(), viewer.grid.spacing()
+        edge = tile.layout().contentsMargins()
+        header = layout.itemAt(0).widget().height()
+        w.seek(1)
+        frame = w.frame
+        with patch.object(w.audio, "start", return_value=True):
+            w.play()
+            w.present_button.click()
+            window = w.presentation
+            QApplication.processEvents()
+            assert window.isFullScreen() and viewer.parentWidget() is window
+            assert layout.itemAt(slot).widget() is w.present_placeholder and w.present_placeholder.isVisible()
+            assert layout.itemAt(0).widget().height() == header
+            assert viewer.tiles[tile.track["id"]] is tile and tile.player is player
+            assert viewer.grid.contentsMargins().isNull() and viewer.grid.spacing() == 0
+            assert tile.layout().contentsMargins().isNull() and tile.label.isHidden()
+            assert w.playing and w.frame == frame
+            window.close()
+            QApplication.processEvents()
+            assert w.playing and w.frame == frame
+            assert w.presentation is None and layout.itemAt(slot).widget() is viewer
+            assert viewer.parentWidget() is panel and w.present_placeholder.isHidden()
+            assert viewer.grid.contentsMargins() == margins and viewer.grid.spacing() == spacing
+            assert tile.layout().contentsMargins() == edge and tile.label.isVisible()
+            assert viewer.tiles[tile.track["id"]] is tile and tile.player is player
+            w.pause()
+
+        QTest.keyClick(w, Qt.Key_F11)
+        window = w.presentation
+        QApplication.processEvents()
+        QTest.keyClick(window, Qt.Key_End)
+        assert w.frame == w.end_frame
+        QTest.keyClick(window, Qt.Key_Home)
+        QTest.keyClick(window, Qt.Key_Right, Qt.ShiftModifier)
+        assert w.frame == round(w.rate)
+        QTest.keyClick(window, Qt.Key_M)
+        QApplication.processEvents()
+        assert len(viewer.tiles) == 2 and all(t.label.isVisible() for t in viewer.tiles.values())
+        other = next(t for t in viewer.tiles.values() if t is not tile)
+        assert other.layout().contentsMargins().isNull()
+        other.stack.setCurrentWidget(other.video)
+        QApplication.processEvents()
+        surfaces = window.windowHandle().findChildren(QWindow)
+        surface = next((s for s in surfaces if s.isVisible()), other.video)
+        window.cursor_timer.timeout.emit()
+        assert surface.cursor().shape() == Qt.BlankCursor
+        QTest.mouseMove(surface, QPoint(10, 10))
+        assert surface.cursor().shape() != Qt.BlankCursor
+        QTest.mouseClick(surface, Qt.LeftButton)
+        assert w.single.isChecked() and viewer.selected == other.track["id"]
+        assert all(t.label.isHidden() for t in viewer.tiles.values())
+        QTest.keyClick(window, Qt.Key_Escape)
+        assert w.presentation is None and all(t.label.isVisible() for t in viewer.tiles.values())
+        w.present_action.trigger()
+        w.results = []
+        w.refresh()
+        assert w.presentation is None and viewer.parentWidget() is panel
 
 
 def test_player_export():
@@ -1760,6 +1847,7 @@ def main():
     test_gui_timeline()
     test_status_shapes()
     test_batch_dialog()
+    test_presentation()
     test_player_export()
     test_gui_drop_keys()
     test_project_edits()

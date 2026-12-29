@@ -19,7 +19,7 @@ import numpy as np
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QEventLoop, QModelIndex, QObject, QPointF, QRectF,
                             QSettings, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap, QPixmapCache, QPolygonF, QShortcut, QUndoCommand, QUndoStack)
+                           QPen, QPixmap, QPixmapCache, QPolygonF, QShortcut, QUndoCommand, QUndoStack, QWindow)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout,
                                QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -32,7 +32,7 @@ import synco_cache
 import synco_project
 import synco_tools as tools
 import synco_update
-from synco_playback import AudioTransport, CameraGrid, frame_timecode
+from synco_playback import AudioTransport, CameraGrid, CameraTile, frame_timecode
 from synco_theme import DARK, LIGHT, QSS, THEME
 
 THEME_MODES = ("system", "light", "dark")
@@ -1294,6 +1294,79 @@ class ExportDialog(QDialog):
         super().accept()
 
 
+def present_screen(screens, current, wanted):
+    if wanted:
+        for screen in screens:
+            if screen.name() == wanted:
+                return screen
+    others = [screen for screen in screens if screen != current]
+    return next((s for s in others if s.size().width() >= s.size().height()), others[0] if others else current)
+
+
+class PresentationWindow(QFrame):
+    closed = Signal()
+
+    def __init__(self, screen):
+        super().__init__(None, Qt.Window | Qt.FramelessWindowHint)
+        self.setObjectName("presentation")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        QVBoxLayout(self).setContentsMargins(0, 0, 0, 0)
+        self.cursor_timer = QTimer(self, interval=2000, singleShot=True)
+        self.cursor_timer.timeout.connect(lambda: self.set_cursor_hidden(True))
+        self.cursor_timer.start()
+        QApplication.instance().installEventFilter(self)
+        QApplication.instance().screenRemoved.connect(self.screen_removed)
+
+    def set_cursor_hidden(self, hidden):
+        for surface in [self, *self.windowHandle().findChildren(QWindow)]:
+            if hidden:
+                surface.setCursor(Qt.BlankCursor)
+            else:
+                surface.unsetCursor()
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if not isinstance(obj, QWindow) or kind not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.Show):
+            return False
+        handle = self.windowHandle()
+        if not handle or (obj != handle and not handle.isAncestorOf(obj)):
+            return False
+        if kind == QEvent.MouseMove:
+            if self.cursor().shape() == Qt.BlankCursor:
+                self.set_cursor_hidden(False)
+            self.cursor_timer.start()
+        elif kind == QEvent.Show and self.cursor().shape() == Qt.BlankCursor:
+            obj.setCursor(Qt.BlankCursor)
+        elif kind == QEvent.MouseButtonPress and obj != handle and event.button() == Qt.LeftButton:
+            # The video surface receives native window events before the tile's widgets.
+            widget = self.childAt(self.mapFromGlobal(event.globalPosition().toPoint()))
+            while widget and not isinstance(widget, CameraTile):
+                widget = widget.parentWidget()
+            if widget:
+                widget.picked.emit(widget.track["id"])
+                return True
+        return False
+
+    def screen_removed(self, screen):
+        if screen == self.screen():
+            self.close()
+
+    def closeEvent(self, event):
+        QApplication.instance().screenRemoved.disconnect(self.screen_removed)
+        QApplication.instance().removeEventFilter(self)
+        self.cursor_timer.stop()
+        self.set_cursor_hidden(False)
+        self.closed.emit()
+        super().closeEvent(event)
+
+
+def keep_display_awake(on):
+    if sys.platform == "win32":
+        import ctypes
+        # ES_CONTINUOUS with ES_SYSTEM_REQUIRED and ES_DISPLAY_REQUIRED during presentation.
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000003 if on else 0x80000000)
+
+
 class SyncoApp(QMainWindow):
     def __init__(self, settings=None, restore=True):
         super().__init__()
@@ -1310,6 +1383,7 @@ class SyncoApp(QMainWindow):
         self.tracks, self.frame, self.end_frame = [], 0, 0
         self.rate = synco_core.DEFAULT_FPS
         self.playing = self.resume_scrub = False
+        self.presentation = None
         self.selected_header = None
         self.audio = AudioTransport(self)
         self.audio.advanced.connect(self.advance)
@@ -1415,6 +1489,11 @@ class SyncoApp(QMainWindow):
         view = bar.addMenu("&View")
         action(view, "Single viewer", lambda: self.set_mode(False))
         action(view, "Multicam viewer", lambda: self.set_mode(True))
+        self.present_action = action(view, "Present", self.toggle_presentation)
+        self.present_action.setShortcuts([QKeySequence("F5"), QKeySequence("F11")])
+        self.screen_menu = view.addMenu("Present on")
+        self.screen_group = QActionGroup(self.screen_menu)
+        self.screen_menu.aboutToShow.connect(self.populate_screens)
         action(view, "Zoom to fit", self.timeline.fit)
         self.show_cut = view.addAction("Show rough cut")
         self.show_cut.setCheckable(True)
@@ -1445,6 +1524,7 @@ class SyncoApp(QMainWindow):
             "Alt+Left / Right    Nudge one frame (Shift for ten)\nAlt+drag    Move a clip\n"
             "Ctrl+Z / Ctrl+Shift+Z    Undo / Redo\nSpace    Play or pause\n"
             "Left / Right    Step one frame (Shift for one second)\nHome / End    Start / end\n"
+            "F5 / F11    Toggle presentation\nEsc    Exit presentation\nM    Switch camera mode in presentation\n"
             "Ctrl+A / Delete    Select all / Remove\nF2    Rename track"))
         self.timeline.zoomChanged.connect(self.view_changed)
         for scroll in (self.timeline.horizontalScrollBar(), self.timeline.verticalScrollBar()):
@@ -1858,12 +1938,81 @@ class SyncoApp(QMainWindow):
             widget.setCheckable(True)
             modes.addWidget(widget)
         tools.addLayout(modes)
+        self.present_button = button("Present", self.toggle_presentation)
+        self.present_button.setToolTip("Present the viewer fullscreen (F5 or F11)")
+        tools.addWidget(self.present_button)
         self.single.setChecked(True)
         layout.addWidget(header)
         self.viewer = CameraGrid()
         self.viewer.picked.connect(self.pick_tile)
         layout.addWidget(self.viewer)
+        self.present_placeholder = QLabel(panel, alignment=Qt.AlignCenter, wordWrap=True)
+        self.present_placeholder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.present_placeholder.hide()
         self.top.addWidget(panel)
+
+    def populate_screens(self):
+        self.screen_menu.clear()
+        wanted = self.settings.value("presentScreen", "")
+        choices = [("Automatic", "")]
+        for i, screen in enumerate(QApplication.screens(), 1):
+            size = screen.size() * screen.devicePixelRatio()
+            here = " (this screen)" if screen == self.screen() else ""
+            choices.append((f"{i}. {screen.name()} ({size.width()}x{size.height()}){here}", screen.name()))
+        selected = 0
+        for i, (label, name) in enumerate(choices):
+            item = self.screen_menu.addAction(label)
+            item.setCheckable(True)
+            self.screen_group.addAction(item)
+            if name and name == wanted:
+                selected = i
+            item.triggered.connect(lambda checked, n=name: self.settings.setValue("presentScreen", n))
+        self.screen_menu.actions()[selected].setChecked(True)
+
+    def toggle_presentation(self):
+        if self.presentation:
+            self.presentation.close()
+        elif self.end_frame:
+            current = self.screen()
+            target = present_screen(QApplication.screens(), current, self.settings.value("presentScreen", ""))
+            window = self.presentation = PresentationWindow(target)
+            window.closed.connect(self.restore_viewer)
+            self.bind_playback_keys(window)
+            for key in ("Esc", "F5", "F11"):
+                QShortcut(QKeySequence(key), window, activated=window.close)
+            QShortcut(QKeySequence("M"), window, activated=lambda: self.set_mode(not self.multi.isChecked()))
+            label = self.present_placeholder
+            label.setText(f"Presenting on {target.name() or 'this screen'}. Press Esc to exit.")
+            label.parentWidget().layout().replaceWidget(self.viewer, label)
+            label.show()
+            window.layout().addWidget(self.viewer)
+            self.viewer.set_presentation(True, self.multi.isChecked())
+            self.viewer.show()
+            # The video surface creates the native window on the old screen. Show it at the target first,
+            # otherwise Windows goes fullscreen on the screen it came from.
+            window.setScreen(target)
+            window.setGeometry(target.geometry())
+            window.setAttribute(Qt.WA_ShowWithoutActivating, target != current)
+            window.show()
+            window.showFullScreen()
+            (self if target != current else window).activateWindow()
+            keep_display_awake(True)
+
+    def restore_viewer(self):
+        label = self.present_placeholder
+        label.parentWidget().layout().replaceWidget(label, self.viewer)
+        label.hide()
+        self.viewer.set_presentation(False, self.multi.isChecked())
+        self.viewer.show()
+        self.presentation = None
+        keep_display_awake(False)
+        self.activateWindow()
+
+    def keyPressEvent(self, event):
+        if self.presentation and event.key() == Qt.Key_Escape:
+            self.presentation.close()
+        else:
+            super().keyPressEvent(event)
 
     def set_mode(self, multi):
         if self.multi.isChecked() != multi or self.single.isChecked() == multi:
@@ -1934,13 +2083,16 @@ class SyncoApp(QMainWindow):
         self.rate = synco_core._snap_rate(self.sequence_fps()).fps
         self.tracks = synco_core.build_tracks(self.results or (), self.rate)
         self.end_frame = max((c["end"] for t in self.tracks for c in t["clips"]), default=0)
+        if self.presentation and not self.end_frame:
+            self.presentation.close()
         self.frame = min(round(seconds * self.rate), self.end_frame)
         self.timeline.refresh(self.model.rows, self.tracks, self.rate)
         self.refresh_cut()
         if self.selected_header not in self.timeline.headers:
             self.selected_header = None
         self.update_viewer()
-        self.transport.setEnabled(bool(self.end_frame))
+        for control in (self.transport, self.present_button, self.present_action):
+            control.setEnabled(bool(self.end_frame))
 
     def show_frame(self):
         self.timeline.playhead = self.frame / self.rate
@@ -2067,14 +2219,7 @@ class SyncoApp(QMainWindow):
         controls.addSpacing(8)
         controls.addWidget(self.clock)
         tools.insertWidget(2, self.transport)
-        for key, action in (("Space", self.toggle_play), ("Home", lambda: self.seek(0)),
-                            ("End", lambda: self.seek(self.end_frame / self.rate)),
-                            ("K", self.pause), ("L", self.play)):
-            QShortcut(QKeySequence(key), self, activated=action)
-        for key, value, frames in (("Left", -1, True), ("Right", 1, True), ("Shift+Left", -1, False),
-                                   ("Shift+Right", 1, False), ("J", -5, False)):
-            QShortcut(QKeySequence(key), self, activated=lambda v=value, f=frames:
-                      self.seek(self.frame / self.rate + (v / self.rate if f else v)))
+        self.bind_playback_keys(self)
         zoom = QLabel("Zoom")
         zoom.setObjectName("secondary")
         tools.addWidget(zoom)
@@ -2091,6 +2236,16 @@ class SyncoApp(QMainWindow):
         layout.addWidget(header)
         layout.addWidget(self.timeline)
         self.splitter.addWidget(panel)
+
+    def bind_playback_keys(self, window):
+        for key, action in (("Space", self.toggle_play), ("Home", lambda: self.seek(0)),
+                            ("End", lambda: self.seek(self.end_frame / self.rate)),
+                            ("K", self.pause), ("L", self.play)):
+            QShortcut(QKeySequence(key), window, activated=action)
+        for key, value, frames in (("Left", -1, True), ("Right", 1, True), ("Shift+Left", -1, False),
+                                   ("Shift+Right", 1, False), ("J", -5, False)):
+            QShortcut(QKeySequence(key), window, activated=lambda v=value, f=frames:
+                      self.seek(self.frame / self.rate + (v / self.rate if f else v)))
 
     def make_status(self):
         bar = self.statusBar()
@@ -2744,6 +2899,8 @@ class SyncoApp(QMainWindow):
             return
         if self.download_cancel is not None:
             self.download_cancel.set()
+        if self.presentation:
+            self.presentation.close()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
         self.clear_autosave()

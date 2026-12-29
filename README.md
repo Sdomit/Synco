@@ -33,11 +33,11 @@ Synco is a desktop app and CLI for editors who want an open-source alternative t
 
 ## Download
 
-For Windows 10 (version 1809 or later) or 11 x64, the recommended download is **Synco-0.1.6-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
+For Windows 10 (version 1809 or later) or 11 x64, the recommended download is **Synco-0.1.7-Setup.exe**. Setup installs Synco for your account by default and offers a desktop shortcut and plugins for detected editors. [GitHub Releases](https://github.com/Sdomit/Synco/releases)
 
 The installer is unsigned. If SmartScreen shows **Windows protected your PC** when opening the installer from the official release, choose **More info** → **Run anyway**.
 
-For a portable installation, download **Synco-0.1.6-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
+For a portable installation, download **Synco-0.1.7-win64.zip** from the same release and extract the entire folder. Both downloads include the desktop app, CLI, FFmpeg, FFprobe and offline editor plugins.
 
 ## Updating
 
@@ -56,6 +56,8 @@ For an existing installation, run Setup over the old version. It reuses your fol
 3. Click **Sync** and review the status and confidence in the clip list.
 4. Scrub the waveform timeline, choose **Multicam** to compare angles, and adjust any clip that needs manual placement.
 5. Click **Export**, choose the formats and output folder, then export the timeline.
+
+Click **Present** or press **F5** or **F11** for fullscreen playback. Choose a display in **View > Present on**, press **M** in the fullscreen viewer to switch camera modes, and press **Esc** to exit.
 
 ![Export dialog with all five timeline formats and a track preview](docs/images/export.png)
 

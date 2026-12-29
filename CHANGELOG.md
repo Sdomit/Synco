@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-29
+
+### Added
+
+- Fullscreen presentation mode. Press **F5** or **F11**, or click **Present** in the Viewer. With two or more screens the video fills another screen while the timeline and controls stay on yours. With one screen it covers the screen and the playback keys keep working.
+- **View > Present on** picks the screen. **M** switches between single and multicam while presenting, and **Esc** exits.
+
 ## [0.1.6] - 2026-12-29
 
 ### Added

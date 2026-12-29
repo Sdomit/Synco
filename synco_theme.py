@@ -154,5 +154,6 @@ QPushButton#updateInstall:hover { background: %(green_hover)s; }
 QProgressDialog#updateDialog QProgressBar::chunk { background: %(green)s; }
 CameraTile { background: %(viewer_bg)s; border: 1px solid %(border)s; }
 QLabel#viewerBlank { background: %(viewer_bg)s; color: %(viewer_text)s; }
+QFrame#presentation, #presentation CameraTile, #presentation QLabel#viewerBlank { background: black; border: none; }
 QLabel#viewerCaption { padding: 5px 8px; background: %(panel)s; }
 """
