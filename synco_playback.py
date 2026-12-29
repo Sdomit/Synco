@@ -369,13 +369,22 @@ class CameraGrid(QFrame):
         self.grid.addWidget(self.empty, 0, 0)
         self.tiles = {}
         self.selected = None
+        self.cameras = []
 
-    def arrange(self, tracks, muted, solo, multi):
-        cameras = active_tracks(tracks, "video", muted, solo)
+    def single_target(self, frame, fps):
+        # The picked camera wins while it has footage at the playhead, otherwise the topmost camera that does.
+        chosen = next((t for t in self.cameras if t["id"] == self.selected), None)
+        if chosen and clip_at(chosen, frame, fps)[0]:
+            return chosen
+        return next((t for t in self.cameras if clip_at(t, frame, fps)[0]), chosen)
+
+    def arrange(self, tracks, muted, solo, multi, frame=0, fps=25):
+        cameras = self.cameras = active_tracks(tracks, "video", muted, solo)
         ids = [t["id"] for t in cameras]
         if self.selected not in ids:
             self.selected = ids[0] if ids else None
-        shown = cameras[:9] if multi else [t for t in cameras if t["id"] == self.selected]
+        target = None if multi else self.single_target(frame, fps)
+        shown = cameras[:9] if multi else [target] if target else []
         for tid, tile in list(self.tiles.items()):
             if not any(t["id"] == tid and tile.track is t for t in shown):
                 self.grid.removeWidget(tile)

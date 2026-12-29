@@ -1329,7 +1329,7 @@ class SyncoApp(QMainWindow):
         self.signals.locate.connect(self.answer_locate)
         self.checking_release = False
         self.manual_update_check = False
-        self.update_banner = self.download_cancel = None
+        self.update_banner = self.download_cancel = self.update_tray = None
         self.signals.release.connect(self.checked_release)
         self.signals.download_progress.connect(self.download_progress_changed)
         self.signals.downloaded.connect(self.download_finished)
@@ -1374,6 +1374,10 @@ class SyncoApp(QMainWindow):
         self.autosave_timer = QTimer(self, interval=120000)
         self.autosave_timer.timeout.connect(self.autosave)
         self.autosave_timer.start()
+        # check_updates skips the network until a day has passed since the last check.
+        self.update_timer = QTimer(self, interval=3600000)
+        self.update_timer.timeout.connect(self.check_updates)
+        self.update_timer.start()
         if restore:
             QTimer.singleShot(0, self, self.offer_recovery)
 
@@ -1870,7 +1874,8 @@ class SyncoApp(QMainWindow):
             self.timeline.headers[tid].name.edit()
 
     def update_viewer(self):
-        extra = self.viewer.arrange(self.tracks, self.timeline.muted, self.timeline.solo, self.multi.isChecked())
+        extra = self.viewer.arrange(self.tracks, self.timeline.muted, self.timeline.solo, self.multi.isChecked(),
+                                    self.frame, self.rate)
         self.extra_cameras.setText(f"+{extra}" if extra else "")
         for tid, header in self.timeline.headers.items():
             selected = tid == self.viewer.selected
@@ -1923,6 +1928,10 @@ class SyncoApp(QMainWindow):
         self.timeline.viewport().update()
         self.clock.setText(f"{frame_timecode(self.frame, self.rate)}  /  {frame_timecode(self.end_frame, self.rate)}")
         running = self.playing and self.audio.seconds() > self.audio.origin
+        if self.single.isChecked():
+            target = self.viewer.single_target(self.frame, self.rate)
+            if target and target["id"] not in self.viewer.tiles:
+                return self.update_viewer()
         for tid, tile in self.viewer.tiles.items():
             tile.display(self.timeline.names.get(tid, tile.track["name"]), self.frame,
                          self.rate, running, self.single.isChecked())
@@ -2072,7 +2081,7 @@ class SyncoApp(QMainWindow):
         self.status.setWordWrap(True)
         bar.addWidget(self.status, 1)
         self.progress = QProgressBar()
-        self.progress.setFixedSize(112, 6)
+        self.progress.setFixedSize(220, 8)
         self.progress.setTextVisible(False)
         bar.addPermanentWidget(self.progress)
         self.cancel_button = button("Cancel", self.cancel_event.set)
@@ -2290,6 +2299,26 @@ class SyncoApp(QMainWindow):
             self.removeToolBar(self.update_banner)
             self.update_banner.deleteLater()
             self.update_banner = None
+        if self.update_tray:
+            self.update_tray.hide()
+
+    def bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def notify_update(self, version):
+        from PySide6.QtWidgets import QSystemTrayIcon
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self.update_tray is None:
+            self.update_tray = QSystemTrayIcon(self.windowIcon(), self)
+            self.update_tray.messageClicked.connect(self.bring_to_front)
+            self.update_tray.activated.connect(self.bring_to_front)
+        self.update_tray.setToolTip(f"Synco {version} is available")
+        self.update_tray.show()
+        self.update_tray.showMessage("Synco update available", f"Synco {version} is ready to install. Click to open Synco.",
+                                     self.windowIcon(), 15000)
 
     def show_update(self, release, manual=False):
         self.dismiss_update()
@@ -2311,6 +2340,9 @@ class SyncoApp(QMainWindow):
             self.settings.setValue("skipVersion", version)
             self.dismiss_update()
         banner.addWidget(button("Skip this version", skip))
+        if not manual and self.settings.value("notifiedVersion") != version:
+            self.settings.setValue("notifiedVersion", version)
+            self.notify_update(version)
 
     def download_update(self, release):
         if self.download_cancel is not None:
@@ -2517,11 +2549,11 @@ class SyncoApp(QMainWindow):
         self.op_started = time.monotonic()
         self.progress_snapshot = (0, 1, label)
         self.progress_lines = []
-        self.log_progress = label.startswith(("Export", "Merging", "Rendering"))
+        self.log_progress = label.startswith(("Export", "Merging", "Rendering", "Syncing"))
         self.last_line = None
         self.progress_timer.start()
         self.progress_dialog = None
-        if label.startswith(("Export", "Merging", "Rendering", "Cache", "Opening", "Saving")):
+        if label.startswith(("Export", "Merging", "Rendering", "Cache", "Opening", "Saving", "Syncing")):
             dialog = self.progress_dialog = QDialog(QApplication.activeModalWidget() or self)
             dialog.setWindowTitle(label.rstrip("…"))
             layout = QVBoxLayout(dialog)
@@ -2555,9 +2587,10 @@ class SyncoApp(QMainWindow):
             raise Cancelled()
         with self.progress_lock:
             self.progress_snapshot = done, total, message
-            if self.log_progress and message != self.last_line:
-                self.progress_lines.append(message)
-                self.last_line = message
+            line = message.split(" - decoded ")[0]
+            if self.log_progress and line != self.last_line:
+                self.progress_lines.append(line)
+                self.last_line = line
 
     def flush_progress(self):
         with self.progress_lock:

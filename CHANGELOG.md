@@ -4,6 +4,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-29
+
+### Added
+
+- Windows notification from the system tray when a new Synco version is available, shown once per version. Clicking it brings Synco to the front.
+- Synco re-checks for updates while it stays open (GitHub is contacted at most once a day).
+
+### Fixed
+
+- The Single viewer follows the playhead: it shows the picked camera while it has footage there, and otherwise the topmost camera that does, instead of going blank.
+- Pressing Sync now opens a progress window with a bar, ETA, the list of steps and Cancel. The status bar progress is wider, and the cache step no longer shows internal file names.
+
 ## [0.1.4] - 2026-12-29
 
 ### Added

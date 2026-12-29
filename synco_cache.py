@@ -125,7 +125,7 @@ def trim(folder, limit=None, progress=None):
         paths = []
     for n, path in enumerate(paths):
         if progress:
-            progress(n, len(paths) * (1 + (limit is not None)), "Checking cache - " + path.name)
+            progress(n, len(paths) * (1 + (limit is not None)), "Checking cache")
         match = _FILES.fullmatch(path.name)
         if match and path.is_file() and not path.is_symlink():
             with suppress(OSError):
