@@ -5,7 +5,7 @@ body:
     id: synco-version
     attributes:
       label: Synco version
-      placeholder: "0.1.5"
+      placeholder: "0.1.6"
     validations:
       required: true
   - type: input

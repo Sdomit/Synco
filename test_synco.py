@@ -17,14 +17,14 @@ import numpy as np
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QFontInfo, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QFontInfo, QDragEnterEvent, QDropEvent, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton
 
 import synco_core
 import synco_cache
 import synco_tools
-from synco_app import (AMBER, BLUE, GRAY, MUTED, NAVY, NO_POSITION, RED, TEXT, Cancelled, ClipModel, ClipRow, ExportDialog, SyncoApp,
+from synco_app import (THEME, NO_POSITION, Cancelled, ClipModel, ClipRow, ExportDialog, SyncoApp,
                        configure, key_for, wedding_demo)
 from synco_playback import Mixer, active_tracks, clip_at, frame_timecode, grid_size
 from synco_core import (FFMPEG, _pathurl, _place_components, _snap_rate, export_xmeml, find_offset,
@@ -465,10 +465,10 @@ def test_track_layout():
 @contextmanager
 def gui():
     app = QApplication.instance() or QApplication([])
-    configure(app)
     with tempfile.TemporaryDirectory() as temp:
         QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, temp)
         settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "SyncoQtTests", "Synco")
+        configure(app, settings)
         window = SyncoApp(settings, restore=False)
         window.show()
         app.processEvents()
@@ -481,6 +481,48 @@ def gui():
                 window.close()
             window.deleteLater()
             app.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_theme():
+    with gui() as w:
+        app = QApplication.instance()
+        hints = app.styleHints()
+        assert w.theme_actions["system"].isChecked()
+        w.sync_finished(wedding_demo())
+
+        def choose_light(dialog):
+            combo = dialog.findChild(QComboBox)
+            assert combo.currentText() == "System"
+            combo.setCurrentText("Light")
+            return QDialog.Accepted
+
+        with patch.object(QDialog, "exec", choose_light):
+            w.preferences_action.trigger()
+
+        def check(mode, resolved):
+            app.processEvents()
+            assert w.theme_actions[mode].isChecked()
+            stored = QSettings(w.settings.fileName(), QSettings.IniFormat)
+            assert stored.value("theme") == mode
+            target = "dark" if resolved == "light" else "light"
+            assert w.theme_button.toolTip() == f"Switch to {target} mode"
+            assert not w.grab().isNull()
+            return app.styleSheet(), app.palette().color(QPalette.Window)
+
+        light_css, light_window = check("light", "light")
+        w.theme_button.click()
+        dark_css, dark_window = check("dark", "dark")
+        assert light_css != dark_css and light_window != dark_window
+        w.theme_actions["system"].trigger()
+        check("system", "light" if hints.colorScheme() == Qt.ColorScheme.Light else "dark")
+        for scheme, look, window in ((Qt.ColorScheme.Light, "light", light_window),
+                                     (Qt.ColorScheme.Unknown, "dark", dark_window)):
+            hints.colorSchemeChanged.emit(scheme)
+            assert check("system", look)[1] == window
+        w.theme_button.click()
+        assert check("light", "light")[1] == light_window
+        hints.colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+        assert app.palette().color(QPalette.Window) == light_window
 
 
 def wait_worker(window, timeout=5):
@@ -566,7 +608,8 @@ def test_gui_feedback():
         assert column(5, 3) == ["reference", "good 57", "weak 9.2"]
         assert column(7, 9)[4:] == ["synced", "no audio track", "unreadable: invalid data",
                                      "matches more than one place", "no match found"]
-        assert [model.index(i, 0).data(Qt.ForegroundRole).name() for i in (1, 2, 5, 6)] == [TEXT, AMBER, RED, RED]
+        assert [model.index(i, 0).data(Qt.ForegroundRole).name() for i in (1, 2, 5, 6)] == [
+            THEME[key] for key in ("text", "amber", "red", "red")]
         assert all(model.index(i, 7).data(Qt.DecorationRole) for i in range(17))
         for col, order in ((4, [0, 2, 1, 4, 3]), (5, [2, 4, 1, 3])):
             for direction in (Qt.AscendingOrder, Qt.DescendingOrder):
@@ -655,7 +698,7 @@ def test_gui_timeline():
         keys = [key_for(r["path"]) for r in results]
         bars = timeline.bars
         assert len(bars) == 14 and bars[key_for(extra["path"])].lane != bars[keys[2]].lane
-        assert [bars[k].color for k in (keys[0], keys[2], keys[8], keys[-2], keys[-1])] == [NAVY, BLUE, AMBER, GRAY, RED]
+        assert [bars[k].color for k in (keys[0], keys[2], keys[8], keys[-2], keys[-1])] == ["navy", "blue", "amber", "gray", "red"]
         assert timeline.components == [(0, 140, 0, False), (164, 272, 1, True)]
         assert bars[keys[-1]].width == 20 and bars[keys[-2]].lane == bars[keys[-1]].lane
         window.search.setText("cama")
@@ -699,7 +742,7 @@ def test_gui_timeline():
 
 def test_status_shapes():
     model = ClipModel()
-    states = ((NAVY, ""), (BLUE, ""), (BLUE, "manual"), (AMBER, ""), (RED, ""), (MUTED, ""))
+    states = (("navy", ""), ("blue", ""), ("blue", "manual"), ("amber", ""), ("red", ""), ("muted", ""))
     model.rows = [ClipRow(str(i), ("",) * 5 + (score, "", "", ""), (), color, {}, {}) for i, (color, score) in enumerate(states)]
     masks = set()
     for row in range(len(states)):
@@ -1692,6 +1735,7 @@ def test_mobile_devices():
 def main():
     began = time.perf_counter()
     assert _pathurl(Path(r"\\nas01\projects\cam A\C0001.MP4")) == "file://nas01/projects/cam%20A/C0001.MP4"
+    test_theme()
     test_devices_and_time()
     test_worker_heartbeat()
     test_mobile_devices()

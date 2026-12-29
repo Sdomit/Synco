@@ -4,6 +4,20 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-29
+
+### Added
+
+- Light and dark themes. A sun/moon button next to Sync switches between them, **View > Theme** and Preferences > Appearance offer System, Light and Dark, and System (the default) follows the Windows setting live.
+
+### Changed
+
+- The update banner, its **Download and install** button and the installer download progress are green, so updates stand apart from sync progress and warnings.
+
+### Fixed
+
+- The installer download percentage no longer overlaps the progress bar. It now shows next to the download message above a thin bar.
+
 ## [0.1.5] - 2026-12-29
 
 ### Added
